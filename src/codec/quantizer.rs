@@ -7,6 +7,7 @@
 
 use anyhow::Result;
 use rayon::prelude::*;
+use std::rc::Rc;
 
 use super::Codec;
 use crate::device::{Device, Tensor};
@@ -101,7 +102,7 @@ impl Codec {
     fn rvq_encode(&self, branch: &str, latent: &[f32], channels: usize, frames: usize,
                   dim: usize, layers: usize) -> Result<Vec<Vec<u32>>> {
         let prefix = format!("encoder.quantizer.{branch}_residual_vector_quantizer");
-        let proj = self.weights.get_f32(&format!("{prefix}.input_proj.weight"))?;
+        let proj = self.host_blob(&format!("{prefix}.input_proj.weight"))?;
         // Conv1d(512 -> 256, k=1, no bias): a channel mix.
         let mut residual = vec![0.0f32; dim * frames];
         for (out_channel, row) in proj.chunks_exact(channels).enumerate().take(dim) {
@@ -120,24 +121,43 @@ impl Codec {
         #[allow(clippy::needless_range_loop)]
         for layer in 0..layers {
             let table = self.codebook_table(&format!("{prefix}.layers.{layer}.codebook"), dim)?;
+            // A plain slice: `Rc<Vec<f32>>` is not `Sync`, the borrowed data is.
+            let entries: &[f32] = table.as_slice();
             let mut indices = vec![0u32; frames];
             indices.par_iter_mut().enumerate().for_each(|(frame, slot)| {
                 let vector: Vec<f32> = (0..dim).map(|d| residual[d * frames + frame]).collect();
-                *slot = nearest(&table, &vector) as u32;
+                *slot = nearest(entries, &vector) as u32;
             });
             for frame in 0..frames {
                 codes[frame][layer] = indices[frame];
                 let slot = indices[frame] as usize;
                 for d in 0..dim {
-                    residual[d * frames + frame] -= table[slot * dim + d];
+                    residual[d * frames + frame] -= entries[slot * dim + d];
                 }
             }
         }
         Ok(codes)
     }
 
+    /// A host-side f32 blob decoded from the checkpoint once and kept.
+    fn host_blob(&self, name: &str) -> Result<Rc<Vec<f32>>> {
+        if let Some(blob) = self.host_cache_ref().borrow().get(name) {
+            return Ok(blob.clone());
+        }
+        let blob = Rc::new(self.weights.get_f32(name)?);
+        self.host_cache_ref().borrow_mut().insert(name.to_string(), blob.clone());
+        Ok(blob)
+    }
+
     /// `embed_sum / clamp(cluster_usage, 1e-5)`, one branch's codebook table.
-    fn codebook_table(&self, prefix: &str, dim: usize) -> Result<Vec<f32>> {
+    ///
+    /// Divided once per layer and cached: it is 2048 x 256 f32 per codebook and
+    /// `rvq_encode` needs all sixteen inside one encode.
+    fn codebook_table(&self, prefix: &str, dim: usize) -> Result<Rc<Vec<f32>>> {
+        let key = format!("{prefix}.table");
+        if let Some(table) = self.host_cache_ref().borrow().get(&key) {
+            return Ok(table.clone());
+        }
         let sums = self.weights.get_f32(&format!("{prefix}.embed_sum"))?;
         let usage = self.weights.get_f32(&format!("{prefix}.cluster_usage"))?;
         let mut table = sums;
@@ -145,6 +165,8 @@ impl Codec {
             let entry = index / dim;
             *value /= usage[entry].max(1e-5);
         }
+        let table = Rc::new(table);
+        self.host_cache_ref().borrow_mut().insert(key, table.clone());
         Ok(table)
     }
 }

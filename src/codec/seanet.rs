@@ -27,12 +27,16 @@ fn causal_conv(codec: &Codec, x: &Tensor, weight_name: &str, bias_name: &str,
         // convolution's PCIe traffic for a tensor this path never reads: at the
         // first decoder block that was 50 ms of a 62 ms stage.
         let packed = codec.packed_conv1d(weight_name, cout, cin, ks)?;
-        let x_cl = gpu.empty("conv1d.x_cl", frames * cin);
-        crate::gpu_ops::transpose(gpu, x.gpu_buffer()?, &x_cl, cin, frames);
-        let y_cl = gpu.empty("conv1d.y_cl", frames * cout);
-        crate::gpu_ops::conv1d_reg8(gpu, &x_cl, packed.gpu_buffer()?, bias.gpu_buffer()?, &y_cl,
+        // Pooled scratch: these are two 72 MB buffers at block 4 and a fresh
+        // Vulkan allocation per call is what made the block-4 `conv1` jitter
+        // between 6.8 and 17.5 ms.
+        let x_cl = dev.uninit([frames, cin])?;
+        crate::gpu_ops::transpose(gpu, x.gpu_buffer()?, x_cl.gpu_buffer()?, cin, frames);
+        let y_cl = dev.uninit([frames, cout])?;
+        crate::gpu_ops::conv1d_reg8(gpu, x_cl.gpu_buffer()?, packed.gpu_buffer()?,
+                                    bias.gpu_buffer()?, y_cl.gpu_buffer()?,
                                     cin, cout, ks, dilation, 1, (ks - 1) * dilation, frames, frames);
-        crate::gpu_ops::transpose(gpu, &y_cl, out.gpu_buffer()?, frames, cout);
+        crate::gpu_ops::transpose(gpu, y_cl.gpu_buffer()?, out.gpu_buffer()?, frames, cout);
         return Ok(out);
     }
     let weight = codec.tensor(weight_name, [cout, cin * ks])?;
@@ -74,11 +78,13 @@ fn causal_conv_cl(codec: &Codec, x_cl: &Tensor, weight_name: &str, bias_name: &s
     let [t_in, cin] = x_cl.shape();
     let packed = codec.packed_conv1d(weight_name, cout, cin, ks)?;
     let bias = codec.vector(bias_name, cout)?;
-    let y = gpu.empty("unit.y_cl", t_in * cout);
+    // Pooled and owned: the tensor returns its buffer to the scratch pool when
+    // the block drops it (owned: false left every activation to the allocator).
+    let y = codec.device().uninit([t_in, cout])?;
     crate::gpu_ops::conv1d_reg8(gpu, x_cl.gpu_buffer()?, packed.gpu_buffer()?, bias.gpu_buffer()?,
-                                &y, cin, cout, ks, dilation, 1, (ks - 1) * dilation, t_in, t_in);
-    Ok(Tensor::Gpu(crate::device::GpuBuffer { raw: y, gpu: std::rc::Rc::clone(gpu), owned: false },
-                   [t_in, cout]))
+                                y.gpu_buffer()?, cin, cout, ks, dilation, 1, (ks - 1) * dilation,
+                                t_in, t_in);
+    Ok(y)
 }
 
 /// SnakeBeta over a channels-last `[time, channels]` tensor, out of place.
@@ -88,9 +94,11 @@ fn snake_cl(codec: &Codec, x_cl: &Tensor, alpha_name: &str, beta_name: &str) -> 
     };
     let [time, channels] = x_cl.shape();
     let (ea, eb) = codec.snake_tables(alpha_name, beta_name, channels)?;
-    let out = codec.device().copy(x_cl)?;
-    crate::gpu_ops::snake_beta_cl(gpu, out.gpu_buffer()?, ea.gpu_buffer()?, eb.gpu_buffer()?,
-                                  time, channels);
+    // One src -> dst pass: the copy this replaced moved the whole activation
+    // (up to 170 MB at block 4) through the device for nothing.
+    let out = codec.device().uninit(x_cl.shape())?;
+    crate::gpu_ops::snake_beta_cl_out(gpu, x_cl.gpu_buffer()?, ea.gpu_buffer()?,
+                                      eb.gpu_buffer()?, out.gpu_buffer()?, time, channels);
     Ok(out)
 }
 
@@ -169,8 +177,9 @@ fn decoder_block(codec: &Codec, x: &Tensor, prefix: &str, upsample_rate: usize) 
     // GPU work is queued, not executed: drain it before reading the clock so a
     // stage's elapsed includes its own execution (flush is a no-op on CPU).
     let lap = |name: &str, phase: &mut std::time::Instant| {
+        if !profile { return; }
         if let crate::device::Device::Gpu(gpu) = dev { gpu.sync(); }
-        if profile { eprintln!("        {name}: {:.3}s", phase.elapsed().as_secs_f64()); }
+        eprintln!("        {name}: {:.3}s", phase.elapsed().as_secs_f64());
         *phase = std::time::Instant::now();
     };
     let cout = cin / 2;
@@ -186,16 +195,20 @@ fn decoder_block(codec: &Codec, x: &Tensor, prefix: &str, upsample_rate: usize) 
 
     // CausalTransConvNet(cin, cout, kernel=2*rate, stride=rate), trimmed to frames*rate.
     let ks = 2 * upsample_rate;
-    let weight = codec.tensor(&format!("{prefix}.block.1.conv.weight"), [cin, cout * ks])?;
-    let bias = codec.vector(&format!("{prefix}.block.1.conv.bias"), cout)?;
-    let mut up = dev.zeros([cout, frames * upsample_rate])?;
-    if let Device::Gpu(_) = dev {
-        up = codec.conv_transpose_phased(&h, &format!("{prefix}.block.1.conv.weight"),
-                                         &format!("{prefix}.block.1.conv.bias"),
-                                         cout, ks, upsample_rate)?;
+    // The GPU path never reads the checkpoint-layout weight or the zero tensor
+    // the CPU path needs: uploading both anyway was 50 ms of a 62 ms first block
+    // (the weight) and a full 72 MB `FILL_F32` per block (the zeros).
+    let mut up = if let Device::Gpu(_) = dev {
+        codec.conv_transpose_phased(&h, &format!("{prefix}.block.1.conv.weight"),
+                                    &format!("{prefix}.block.1.conv.bias"),
+                                    cout, ks, upsample_rate)?
     } else {
+        let weight = codec.tensor(&format!("{prefix}.block.1.conv.weight"), [cin, cout * ks])?;
+        let bias = codec.vector(&format!("{prefix}.block.1.conv.bias"), cout)?;
+        let mut up = dev.zeros([cout, frames * upsample_rate])?;
         ops::conv_transpose1d(dev, &h, &weight, &bias, &mut up, ks, upsample_rate)?;
-    }
+        up
+    };
     lap("transposed conv", &mut phase);
 
     if let Device::Gpu(_) = dev {
@@ -236,11 +249,18 @@ impl Codec {
     }
 
     /// Same for the encoder half: a short silent signal walks every stage.
+    ///
+    /// It used to end in `encode_codes`, which downloads the latents and runs the
+    /// host side of the quantiser - so warming read back the whole activation and
+    /// then threw the answer away. Warming now stops at the last convolution: it
+    /// builds the pipelines and uploads (or packs) every weight, which is all the
+    /// first real encode needs.
     pub fn warm_encoder(&self) -> Result<()> {
         let Device::Gpu(gpu) = self.device() else {
             return Ok(());
         };
         gpu.set_no_record(true);
+        gpu.begin_bulk_upload();
         let samples = vec![0.0f32; 4800];
         let walked = self.device().tensor([1, samples.len()], &samples)
             .and_then(|audio| self.seanet_encode(&audio))
@@ -251,10 +271,10 @@ impl Codec {
                 let transformed = self.encoder_transformer(&time_major)?;
                 let mut back = self.device().zeros([transformed.shape()[1], transformed.shape()[0]])?;
                 crate::ops::transpose(self.device(), &transformed, &mut back)?;
-                let down = self.encoder_downsample(&back)?;
-                self.encode_codes(&down).map(|_| ())
+                self.encoder_downsample(&back).map(|_| ())
             });
         gpu.set_no_record(false);
+        gpu.end_bulk_upload();
         gpu.sync();
         walked?;
         Ok(())
@@ -309,18 +329,22 @@ impl Codec {
             t.push(("snake".to_string(), self.device().copy(&h)?));
         }
         if profile { if let crate::device::Device::Gpu(gpu) = self.device() { gpu.sync(); } eprintln!("      final snake: {:.3}s", phase.elapsed().as_secs_f64()); phase = std::time::Instant::now(); }
-        let mut pcm = causal_conv(self, &h, "decoder.decoder.6.conv.weight",
+        let pcm = causal_conv(self, &h, "decoder.decoder.6.conv.weight",
                                   "decoder.decoder.6.conv.bias", 1, 7, 1)?;
         if profile { if let crate::device::Device::Gpu(gpu) = self.device() { gpu.sync(); } eprintln!("      final conv: {:.3}s", phase.elapsed().as_secs_f64()); }
 
         // `wav.clamp(min=-1, max=1)`: the reference's own saturation, which is also
-        // where its occasional click comes from.
-        let mut host = self.device().read(&pcm)?;
-        for v in host.iter_mut() {
-            *v = v.clamp(-1.0, 1.0);
+        // where its occasional click comes from. Done on the device - the host
+        // version downloaded the whole waveform, clamped it and uploaded it again.
+        let mut clamped = self.device().uninit(pcm.shape())?;
+        if let Device::Gpu(gpu) = self.device() {
+            crate::gpu_ops::clamp(gpu, pcm.gpu_buffer()?, clamped.gpu_buffer()?, pcm.numel());
+        } else {
+            let host = self.device().read(&pcm)?;
+            let values: Vec<f32> = host.iter().map(|v| v.clamp(-1.0, 1.0)).collect();
+            self.device().write(&mut clamped, &values)?;
         }
-        self.device().write(&mut pcm, &host)?;
-        Ok(pcm)
+        Ok(clamped)
     }
 
     /// Samples per latent frame: `prod(upsample_rates + upsampling_ratios)`, the
@@ -346,6 +370,12 @@ impl Codec {
         const SLOTS: usize = 16; // codebooks per frame in `codes`
         let dev = self.device();
         let per_frame = self.samples_per_frame();
+        // One chunk covers the whole utterance: the loop below would decode it
+        // into a temporary, clamp it there, and then copy the entire waveform to
+        // `out` - two extra full-length passes over up to 14.9 s of PCM.
+        if frames <= CHUNK {
+            return self.decode_latent(codes, frames);
+        }
         let mut out = dev.zeros([1, frames * per_frame])?;
         let mut start = 0usize;
         while start < frames {

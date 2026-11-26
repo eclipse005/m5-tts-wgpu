@@ -59,13 +59,14 @@ pub struct Lm {
     /// Raw bf16 weight rows, kept as the checkpoint stores them so the decode GEMVs
     /// read half the bytes (see `cpu_ops::dot_bf16`).
     bf16_cache: RefCell<HashMap<String, Rc<Vec<u8>>>>,
-    /// Embedding tables stay on the host: one frame needs 17 lookups, and copying
-    /// 333 MB of tables to the device for that would be absurd.
-    text_emb: Vec<f32>,
-    audio_emb: Vec<f32>,
-    /// `audio_head` as `[codebooks-1, hidden, vocab]`, kept on the host because the
-    /// depth decoder needs a different per-codebook transpose each step.
-    audio_head: Vec<f32>,
+    /// `text_embeddings` (129,992 x 512) is **not** decoded at load: it is
+    /// 266 MiB as f32 and one synthesis reads a few dozen rows of it out of the
+    /// checkpoint mapping instead (see `Weights::read_f32_rows`).
+    ///
+    /// `audio_embeddings` stays resident only on the CPU backend, which looks up
+    /// 17 rows per frame; the GPU backend keeps its own device copy and decodes
+    /// rows on demand for the host-side frame embedding.
+    audio_emb: Option<Vec<f32>>,
     text_vocab: usize,
     /// Fixed decode-step scratch on the GPU (attended/x1/gate_up/out) so the
     /// fused layer does not allocate four buffers per layer step - in situ each
@@ -94,16 +95,14 @@ impl Lm {
         crate::weights::validate(&weights, &specs).context("LM weight contract")?;
 
         let text_vocab = tok.vocab_size();
-        let text_emb = weights.get_f32("text_embeddings.weight")?;
-        let audio_emb = weights.get_f32("audio_embeddings.weight")?;
-        let audio_head = weights.get_f32("audio_head")?;
-        if text_emb.len() != text_vocab * HIDDEN {
-            bail!("text_embeddings has {} values, expected {}", text_emb.len(), text_vocab * HIDDEN);
-        }
-        if audio_emb.len() != AUDIO_VOCAB * CODEBOOKS * HIDDEN {
-            bail!("audio_embeddings has {} values, expected {}", audio_emb.len(),
-                  AUDIO_VOCAB * CODEBOOKS * HIDDEN);
-        }
+        // Shapes come from the contract check above; nothing is decoded here.
+        // The audio table is materialised on the CPU backend only, where the
+        // per-frame lookup would otherwise re-decode rows from the mapping.
+        let audio_emb = if dev.is_gpu() {
+            None
+        } else {
+            Some(weights.get_f32("audio_embeddings.weight")?)
+        };
         Ok(Self {
             cfg,
             tok,
@@ -112,9 +111,7 @@ impl Lm {
             weights,
             cache: RefCell::new(HashMap::new()),
             bf16_cache: RefCell::new(HashMap::new()),
-            text_emb,
             audio_emb,
-            audio_head,
             text_vocab,
             gpu_scratch: RefCell::new(None),
             gpu_rope: RefCell::new(None),
@@ -136,7 +133,7 @@ impl Lm {
         if entry.dtype != crate::weights::DType::Bf16 {
             return None;
         }
-        let bytes = Rc::new(entry.data.clone());
+        let bytes = Rc::new(entry.raw_bytes().to_vec());
         self.bf16_cache.borrow_mut().insert(name.to_string(), bytes.clone());
         Some(bytes)
     }
@@ -146,8 +143,16 @@ impl Lm {
         &self.cache
     }
 
-    pub fn audio_embedding_table(&self) -> &[f32] {
-        &self.audio_emb
+    /// `rows` rows of the audio embedding table starting at `first`, borrowed
+    /// from the resident CPU table when there is one.
+    pub fn audio_embedding_rows(&self, first: usize, rows: usize)
+                                -> Result<std::borrow::Cow<'_, [f32]>> {
+        match &self.audio_emb {
+            Some(table) => Ok(std::borrow::Cow::Borrowed(
+                &table[first * HIDDEN..(first + rows) * HIDDEN])),
+            None => Ok(std::borrow::Cow::Owned(
+                self.weights.read_f32_rows("audio_embeddings.weight", first, rows)?)),
+        }
     }
 
     /// One codebook's projection matrix, transposed to `[vocab, HIDDEN]` and cached.
@@ -159,8 +164,10 @@ impl Lm {
         if let Some(t) = self.cache.borrow().get(&key) {
             return Ok(t.clone());
         }
-        let stride = HIDDEN * AUDIO_VOCAB;
-        let slice = &self.audio_head[codebook * stride..(codebook + 1) * stride];
+        // One codebook's `[hidden, vocab]` slice, decoded from the mapping: it is
+        // 4.2 MB. Holding all fifteen (63 MB) resident only to transpose them
+        // once each was most of this model's host footprint.
+        let slice = self.weights.read_f32_rows("audio_head", codebook, 1)?;
         let mut rows = vec![0.0f32; AUDIO_VOCAB * HIDDEN];
         for h in 0..HIDDEN {
             for v in 0..AUDIO_VOCAB {

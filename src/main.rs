@@ -1,7 +1,7 @@
 //! `m5-tts` — M5-TTS 50M in Rust (wgpu GPU + hand-written CPU).
 
 use anyhow::{bail, Result};
-use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use m5_tts_wgpu::config::{ConditioningMeta, ModelConfig};
 use m5_tts_wgpu::pipeline::{Args, Pipeline};
 use m5_tts_wgpu::tok::Tok;
@@ -26,27 +26,8 @@ enum Command {
     Synth(Synth),
     /// Check a checkpoint bundle against this port's tensor and vocabulary contract.
     Inspect(Inspect),
-}
-
-#[derive(Copy, Clone, Debug, ValueEnum)]
-enum DeviceChoice {
-    /// GPU when one is usable, otherwise the CPU backend (default).
-    Auto,
-    /// Hand-written CPU backend, no wgpu.
-    Cpu,
-    /// wgpu GPU (Vulkan / Metal / GL); fails when no adapter is usable.
-    #[value(alias = "cuda")]
-    Gpu,
-}
-
-impl DeviceChoice {
-    fn spec(self) -> &'static str {
-        match self {
-            DeviceChoice::Auto => "auto",
-            DeviceChoice::Cpu => "cpu",
-            DeviceChoice::Gpu => "gpu",
-        }
-    }
+    /// List the wgpu adapters this machine offers, with their capabilities.
+    ListDevices,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -100,8 +81,11 @@ struct Synth {
     /// WAV file to write; `-` streams 24 kHz mono PCM16 to standard output.
     #[arg(long, default_value = "output.wav")]
     output: String,
-    #[arg(long, value_enum, default_value_t = DeviceChoice::Auto)]
-    device: DeviceChoice,
+    /// Backend: `auto` (default), `cpu`, `gpu`/`cuda`, or an adapter selector
+    /// `vulkan[:N]`, `metal[:N]`, `gl[:N]`, `#N`, or a name substring.
+    /// `m5-tts list-devices` prints what this machine offers.
+    #[arg(long, default_value = "auto")]
+    device: String,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -114,7 +98,20 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Synth(a) => synth(a),
         Command::Inspect(a) => inspect(a),
+        Command::ListDevices => list_devices(),
     }
+}
+
+fn list_devices() -> Result<()> {
+    let adapters = m5_tts_wgpu::gpu::list_adapters()?;
+    println!("{} wgpu adapter(s); --device takes auto, cpu, gpu, vulkan[:N], metal[:N], gl[:N], #N or a name substring",
+             adapters.len());
+    for (index, caps) in adapters.iter().enumerate() {
+        println!("#{index} {}", caps.summary());
+        println!("    vendor 0x{:04x} device 0x{:04x} driver {} {}",
+                 caps.vendor, caps.device, caps.driver, caps.driver_info);
+    }
+    Ok(())
 }
 
 fn synth(a: Synth) -> Result<()> {
@@ -127,7 +124,13 @@ fn synth(a: Synth) -> Result<()> {
     };
 
     let started = Instant::now();
-    let pipeline = Pipeline::load(&a.bundle.model, &a.bundle.codec, a.device.spec())?;
+    let pipeline = Pipeline::load(&a.bundle.model, &a.bundle.codec, &a.device)?;
+    if a.prompt_wav.is_some() {
+        // The command line already says a prompt recording is coming, so the
+        // encoder's 225 MB belongs to "weights resident", exactly where the
+        // reference implementation pays for it - not to the synthesis timer.
+        pipeline.warm_encoder()?;
+    }
     eprintln!(
         "device: {} (weights resident in {:.2}s)",
         pipeline.describe(),

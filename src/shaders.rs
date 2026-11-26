@@ -1,5 +1,11 @@
 //! WGSL kernels. Each entry point is one dispatch; host wrappers live in
 //! `crate::ops`.
+//!
+//! [`ALL_SHADERS`] lists every source here; [`validate_wgsl`],
+//! [`workgroup_bytes`] and [`divergent_barriers`] are the static checks
+//! `gpu_check` and the test suite run over it (no adapter required).
+
+use wgpu::naga;
 
 /// `y += x`, in place (`y` is read_write, `x` read-only).
 pub const RESIDUAL_F32: &str = r#"
@@ -241,49 +247,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let c = gid.y;
     if (r >= p[0] || c >= p[1]) { return; }
     y[c * p[0] + r] = x[r * p[1] + c];
-}
-"#;
-
-/// Single-token GEMV with bf16 weights packed 2-per-u32 (resident, decoded
-/// in-shader): warp-per-row, 8 rows per workgroup, f32 accumulate. Halves the
-/// weight traffic for the LM decode GEMVs. Port of ming-3.0-tts GEMV_BF16W.
-pub const GEMV_BF16W_M5: &str = r#"
-// 0=rows 1=in_words (in_features / 2)
-@group(0) @binding(0) var<storage, read> w: array<u32>;
-@group(0) @binding(1) var<storage, read> x: array<f32>;
-@group(0) @binding(2) var<storage, read_write> y: array<f32>;
-@group(0) @binding(3) var<storage, read> p: array<u32, 2>;
-var<workgroup> red: array<array<f32, 32>, 8>;
-
-fn bf_lo(u: u32) -> f32 { return bitcast<f32>((u & 0xFFFFu) << 16u); }
-fn bf_hi(u: u32) -> f32 { return bitcast<f32>((u & 0xFFFF0000u)); }
-
-@compute @workgroup_size(256)
-fn main(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let warp = lid.x / 32u;
-    let lane = lid.x % 32u;
-    let row = wg.x * 8u + warp;
-    var acc = 0.0;
-    if (row < p[0]) {
-        let wbase = row * p[1];
-        var wi = lane;
-        loop {
-            if (wi >= p[1]) { break; }
-            let u = w[wbase + wi];
-            acc = acc + bf_lo(u) * x[wi * 2u] + bf_hi(u) * x[wi * 2u + 1u];
-            wi = wi + 32u;
-        }
-    }
-    red[warp][lane] = acc;
-    workgroupBarrier();
-    if (lane == 0u) {
-        var sum = 0.0;
-        for (var i = 0u; i < 32u; i = i + 1u) { sum = sum + red[warp][i]; }
-        y[row] = sum;
-    }
 }
 "#;
 
@@ -733,114 +696,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let i = gid.x + gid.y * nwg.x * 128u;
     if (i >= p[0]) { return; }
     y[i] = x[i];
-}
-"#;
-
-/// Tiled conv1d: implicit GEMM over `K = cin * ks`.
-///
-/// One workgroup computes an 8-channel x 32-time tile; the K loop stages an 8x8
-/// weight block and an 8x32 input window in workgroup memory. That is ~6x less
-/// global traffic than the per-output form and keeps each dispatch in the
-/// microsecond range, which is what stops the Windows TDR watchdog on the last
-/// SEANet block.
-pub const CONV1D_TILED_F32: &str = r#"
-// 0=cin 1=cout 2=ks 3=dilation 4=stride 5=pad 6=t_in 7=t_out
-@group(0) @binding(0) var<storage, read> x: array<f32>;
-@group(0) @binding(1) var<storage, read> w: array<f32>;
-@group(0) @binding(2) var<storage, read> b: array<f32>;
-@group(0) @binding(3) var<storage, read_write> y: array<f32>;
-@group(0) @binding(4) var<storage, read> p: array<u32, 8>;
-
-const BM: u32 = 8u;
-const BN: u32 = 32u;
-const BK: u32 = 8u;
-var<workgroup> As: array<array<f32, 8>, 8>;
-var<workgroup> Bs: array<array<f32, 32>, 8>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let co0 = wid.x * BM;
-    let t0 = wid.y * BN;
-    let kdim = p[0] * p[2];
-    let row = li / BN;
-    let col = li % BN;
-    var acc = 0.0;
-    let chunks = (kdim + BK - 1u) / BK;
-    for (var c0 = 0u; c0 < chunks; c0 = c0 + 1u) {
-        if (li < BM * BK) {
-            let r = li / BK;
-            let kk = c0 * BK + (li % BK);
-            var v = 0.0;
-            if (co0 + r < p[1] && kk < kdim) { v = w[(co0 + r) * kdim + kk]; }
-            As[r][li % BK] = v;
-        }
-        {
-            let kk = c0 * BK + row;
-            var v = 0.0;
-            if (kk < kdim) {
-                let ci = kk / p[2];
-                let k = kk % p[2];
-                let src = i32(t0 + col) * i32(p[4]) + i32(k * p[3]) - i32(p[5]);
-                if (src >= 0 && src < i32(p[6])) { v = x[ci * p[6] + u32(src)]; }
-            }
-            Bs[row][col] = v;
-        }
-        workgroupBarrier();
-        for (var i = 0u; i < BK; i = i + 1u) {
-            acc = acc + As[row][i] * Bs[i][col];
-        }
-        workgroupBarrier();
-    }
-    let co = co0 + row;
-    let t = t0 + col;
-    if (co < p[1] && t < p[7]) {
-        y[co * p[7] + t] = acc + b[co];
-    }
-}
-"#;
-
-/// Streaming conv1d: 8 output channels per thread, one timestep per lane.
-///
-/// The codec's shapes are narrow in channels (96..1536) and very long in time
-/// (up to 182 400), which makes the implicit-GEMM tiling barrier-bound: 84 K
-/// chunks x 2 barriers per workgroup cost more than the arithmetic. This form
-/// keeps 8 accumulators in registers, streams `x` coalesced across lanes and
-/// lets L1/L2 absorb the reuse across the 8 channels, which measured 15x faster
-/// than the tiled version on the same layer.
-pub const CONV1D_STREAM_F32: &str = r#"
-// 0=cin 1=cout 2=ks 3=dilation 4=stride 5=pad 6=t_in 7=t_out
-@group(0) @binding(0) var<storage, read> x: array<f32>;
-@group(0) @binding(1) var<storage, read> w: array<f32>;
-@group(0) @binding(2) var<storage, read> b: array<f32>;
-@group(0) @binding(3) var<storage, read_write> y: array<f32>;
-@group(0) @binding(4) var<storage, read> p: array<u32, 8>;
-
-const BC: u32 = 8u;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    // x-major over time so consecutive workgroups keep the same 21 KB weight
-    // block hot and stream a new input window (the swapped order thrashing both).
-    let co0 = wid.y * BC;
-    let t = wid.x * 256u + lid.x;
-    if (t >= p[7]) { return; }
-    var acc: array<f32, 8>;
-    for (var c = 0u; c < BC; c = c + 1u) { acc[c] = 0.0; }
-    for (var ci = 0u; ci < p[0]; ci = ci + 1u) {
-        for (var k = 0u; k < p[2]; k = k + 1u) {
-            let src = i32(t) * i32(p[4]) + i32(k * p[3]) - i32(p[5]);
-            if (src < 0 || src >= i32(p[6])) { continue; }
-            let xv = x[ci * p[6] + u32(src)];
-            for (var c = 0u; c < BC; c = c + 1u) {
-                if (co0 + c < p[1]) {
-                    acc[c] = acc[c] + xv * w[(co0 + c) * p[0] * p[2] + ci * p[2] + k];
-                }
-            }
-        }
-    }
-    for (var c = 0u; c < BC; c = c + 1u) {
-        if (co0 + c < p[1]) { y[(co0 + c) * p[7] + t] = acc[c] + b[co0 + c]; }
-    }
 }
 "#;
 
@@ -1602,313 +1457,6 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
 }
 "#;
 
-/// Arena variant of RMS_NORM_F32: params at binding 0 (uniform, dynamic offset).
-pub const FUSED_RMS: &str = r#"
-// 0=rows 1=cols 2=eps(bits) 3=0
-struct P { a: u32, b: u32, c: u32, d: u32 }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> x: array<f32>;
-@group(0) @binding(2) var<storage, read> w: array<f32>;
-@group(0) @binding(3) var<storage, read_write> y: array<f32>;
-var<workgroup> partial: array<f32, 64>;
-
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let cols = p.b;
-    let row = wid.x;
-    let lane = lid.x;
-    let base = row * cols;
-    var acc = 0.0;
-    var c = lane;
-    loop {
-        if (c >= cols) { break; }
-        let v = x[base + c];
-        acc = acc + v * v;
-        c = c + 64u;
-    }
-    partial[lane] = acc;
-    workgroupBarrier();
-    if (lane == 0u) {
-        var total = 0.0;
-        for (var i = 0u; i < 64u; i = i + 1u) { total = total + partial[i]; }
-        let eps = bitcast<f32>(p.c);
-        partial[0] = inverseSqrt(total / f32(cols) + eps);
-    }
-    workgroupBarrier();
-    let inv = partial[0];
-    var c2 = lane;
-    loop {
-        if (c2 >= cols) { break; }
-        y[base + c2] = x[base + c2] * inv * w[c2];
-        c2 = c2 + 64u;
-    }
-}
-"#;
-
-/// Arena variant of GEMV_F32: params at binding 0 (uniform, dynamic offset).
-pub const FUSED_GEMV: &str = r#"
-// Shared with LINEAR_F32: 0=m 1=n 2=k 3=has_bias
-struct P { a: u32, b: u32, c: u32, d: u32 }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> x: array<f32>;
-@group(0) @binding(2) var<storage, read> w: array<f32>;
-@group(0) @binding(3) var<storage, read> b: array<f32>;
-@group(0) @binding(4) var<storage, read_write> y: array<f32>;
-var<workgroup> red: array<array<f32, 32>, 8>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let warp = lid.x / 32u;
-    let lane = lid.x % 32u;
-    let row = wid.x * 8u + warp;
-    let kdim = p.c;
-    var acc = 0.0;
-    if (row < p.b) {
-        let base = row * kdim;
-        var i = lane;
-        loop {
-            if (i >= kdim) { break; }
-            acc = acc + x[i] * w[base + i];
-            i = i + 32u;
-        }
-    }
-    red[warp][lane] = acc;
-    workgroupBarrier();
-    if (lane == 0u && row < p.b) {
-        var sum = 0.0;
-        for (var i = 0u; i < 32u; i = i + 1u) { sum = sum + red[warp][i]; }
-        if (p.d == 1u) { sum = sum + b[row]; }
-        y[row] = sum;
-    }
-}
-"#;
-
-/// Arena variant of QKV_ATTEND_F32: params at binding 0 (uniform, dynamic offset).
-pub const FUSED_QKV_ATTEND: &str = r#"
-// 0=q_rows 1=kv_rows 2=head_dim 3=position 4=heads
-struct P { a: u32, b: u32, c: u32, d: u32, e: u32 }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> qkv: array<f32>;
-@group(0) @binding(2) var<storage, read_write> cache_k: array<f32>;
-@group(0) @binding(3) var<storage, read_write> cache_v: array<f32>;
-@group(0) @binding(4) var<storage, read_write> attended: array<f32>;
-@group(0) @binding(5) var<storage, read> cos_t: array<f32>;
-@group(0) @binding(6) var<storage, read> sin_t: array<f32>;
-var<workgroup> qs: array<f32, 64>;
-var<workgroup> ks: array<f32, 64>;
-var<workgroup> scores: array<f32, 1024>;
-var<workgroup> red123: array<f32, 1>;
-
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let head = wid.x;
-    let hd = p.c;   // head_dim (p.b is kv_rows)
-    let t = lid.x;
-    let qo = head * hd;
-    let kvh = head / (p.a / p.b);  // heads / kv_heads
-
-    // Load this head's projected q and its kv head's k/v rows.
-    qs[t] = qkv[qo + t];
-    ks[t] = qkv[p.a + kvh * hd + t];
-    let vv = qkv[p.a + p.b + kvh * hd + t];
-
-    // Rotate-half rope inside the 64-dim head (t < 32 owns the (j, j+32) pair).
-    // The cos/sin table covers every position; this layer reads row `p.c`.
-    workgroupBarrier();
-    if (t < hd / 2u) {
-        let c = cos_t[p.d * hd + t];
-        let sn = sin_t[p.d * hd + t];
-        let ha = qs[t]; let hb = qs[t + hd / 2u];
-        qs[t] = ha * c - hb * sn;
-        qs[t + hd / 2u] = hb * c + ha * sn;
-        let ka = ks[t]; let kb = ks[t + hd / 2u];
-        ks[t] = ka * c - kb * sn;
-        ks[t + hd / 2u] = kb * c + ka * sn;
-    }
-    workgroupBarrier();
-
-    // Append to the cache at this position (expanded q-head layout, disjoint).
-    let off = p.d * p.a + qo;
-    cache_k[off + t] = ks[t];
-    cache_v[off + t] = vv;
-    workgroupBarrier();
-
-    // Attention over rows 0..=position: scores in shared, softmax in thread 0,
-    // weighted sum per thread over this head's value slice.
-    let len = p.d + 1u;
-    let scale = 1.0 / sqrt(f32(hd));
-    for (var j = t; j < len; j = j + 64u) {
-        var acc = 0.0;
-        for (var i = 0u; i < hd; i = i + 1u) { acc = acc + qs[i] * cache_k[j * p.a + qo + i]; }
-        scores[j] = acc * scale;
-    }
-    workgroupBarrier();
-    if (t == 0u) {
-        var maxs = -1e30;
-        for (var j = 0u; j < len; j = j + 1u) { maxs = max(maxs, scores[j]); }
-        var sum = 0.0;
-        for (var j = 0u; j < len; j = j + 1u) {
-            let e = exp(scores[j] - maxs);
-            scores[j] = e;
-            sum = sum + e;
-        }
-        red123[0u] = 1.0 / sum;
-    }
-    workgroupBarrier();
-    let inv_sum = red123[0u];
-    if (t < hd) {
-        var acc = 0.0;
-        for (var j = 0u; j < len; j = j + 1u) {
-            acc = acc + scores[j] * cache_v[j * p.a + qo + t];
-        }
-        attended[qo + t] = acc * inv_sum;
-    }
-}
-"#;
-
-/// Arena variant of GEMV_ADD_F32: params at binding 0 (uniform, dynamic offset).
-pub const FUSED_GEMV_ADD: &str = r#"
-// 0=n 1=k
-struct P { a: u32, b: u32 }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> x: array<f32>;
-@group(0) @binding(2) var<storage, read> w: array<f32>;
-@group(0) @binding(3) var<storage, read> res: array<f32>;
-@group(0) @binding(4) var<storage, read_write> y: array<f32>;
-var<workgroup> red: array<array<f32, 32>, 8>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let warp = lid.x / 32u;
-    let lane = lid.x % 32u;
-    let row = wid.x * 8u + warp;
-    var acc = 0.0;
-    if (row < p.a) {
-        let base = row * p.b;
-        var i = lane;
-        loop {
-            if (i >= p.b) { break; }
-            acc = acc + x[i] * w[base + i];
-            i = i + 32u;
-        }
-    }
-    red[warp][lane] = acc;
-    workgroupBarrier();
-    if (lane == 0u && row < p.a) {
-        var sum = 0.0;
-        for (var i = 0u; i < 32u; i = i + 1u) { sum = sum + red[warp][i]; }
-        y[row] = sum + res[row];
-    }
-}
-"#;
-
-/// Arena variant of NORM_GATEUP_F32: params at binding 0 (uniform, dynamic offset).
-pub const FUSED_NORM_GATEUP: &str = r#"
-// 0=inter 1=hidden 2=eps_bits
-struct P { a: u32, b: u32, c: u32 }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> x: array<f32>;
-@group(0) @binding(2) var<storage, read> norm_w: array<f32>;
-@group(0) @binding(3) var<storage, read> gate_w: array<f32>;
-@group(0) @binding(4) var<storage, read> up_w: array<f32>;
-@group(0) @binding(5) var<storage, read_write> y: array<f32>;
-var<workgroup> normed: array<f32, 512>;
-var<workgroup> nred: array<f32, 256>;
-var<workgroup> wred: array<array<f32, 32>, 8>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let hidden = p.b;
-    let inter = p.a;
-    let warp = lid.x / 32u;
-    let lane = lid.x % 32u;
-
-    // One norm per 64-row workgroup: 512 loads amortised over 8 warps x 8 rows.
-    var sq = 0.0;
-    for (var i = lid.x; i < hidden; i = i + 256u) { sq = sq + x[i] * x[i]; }
-    nred[lid.x] = sq;
-    workgroupBarrier();
-    if (lid.x == 0u) {
-        var sum = 0.0;
-        for (var i = 0u; i < 256u; i = i + 1u) { sum = sum + nred[i]; }
-        nred[0u] = 1.0 / sqrt(sum / f32(hidden) + bitcast<f32>(p.c));
-    }
-    workgroupBarrier();
-    let inv = nred[0u];
-    for (var i = lid.x; i < hidden; i = i + 256u) {
-        normed[i] = x[i] * inv * norm_w[i];
-    }
-    workgroupBarrier();
-
-    // Eight warps x eight rows: warp `w` handles rows wg*64 + w + 8*r.
-    for (var r = 0u; r < 8u; r = r + 1u) {
-        let row = wid.x * 64u + warp + 8u * r;
-        if (row < 2u * inter) {
-            var acc = 0.0;
-            if (row < inter) {
-                let wrow = row * hidden;
-                for (var i = lane; i < hidden; i = i + 32u) {
-                    acc = acc + normed[i] * gate_w[wrow + i];
-                }
-            } else {
-                let wrow = (row - inter) * hidden;
-                for (var i = lane; i < hidden; i = i + 32u) {
-                    acc = acc + normed[i] * up_w[wrow + i];
-                }
-            }
-            wred[warp][lane] = acc;
-            workgroupBarrier();
-            if (lane == 0u) {
-                var sum = 0.0;
-                for (var i = 0u; i < 32u; i = i + 1u) { sum = sum + wred[warp][i]; }
-                y[row] = sum;
-            }
-            workgroupBarrier();
-        }
-    }
-}
-"#;
-
-/// Arena variant of SILU_DOWN_F32: params at binding 0 (uniform, dynamic offset).
-pub const FUSED_SILU_DOWN: &str = r#"
-// 0=inter 1=hidden
-struct P { a: u32, b: u32 }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> gate_up: array<f32>;
-@group(0) @binding(2) var<storage, read> down_w: array<f32>;
-@group(0) @binding(3) var<storage, read> x1: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<f32>;
-var<workgroup> red: array<array<f32, 32>, 8>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let inter = p.a;
-    let warp = lid.x / 32u;
-    let lane = lid.x % 32u;
-    let row = wid.x * 8u + warp;
-    var acc = 0.0;
-    if (row < p.b) {
-        let base = row * inter;
-        var i = lane;
-        loop {
-            if (i >= inter) { break; }
-            let g = gate_up[i];
-            let u = gate_up[inter + i];
-            let act = g / (1.0 + exp(-g)) * u;
-            acc = acc + act * down_w[base + i];
-            i = i + 32u;
-        }
-    }
-    red[warp][lane] = acc;
-    workgroupBarrier();
-    if (lane == 0u && row < p.b) {
-        var sum = 0.0;
-        for (var i = 0u; i < 32u; i = i + 1u) { sum = sum + red[warp][i]; }
-        out[row] = sum + x1[row];
-    }
-}
-"#;
-
 /// GEMV with a residual add in the epilogue: `y[r] = dot(w[r], x) + res[r]`.
 pub const GEMV_ADD_F32: &str = r#"
 // 0=n 1=k
@@ -1993,14 +1541,18 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     // stride (eight banks in conflict per load).
     let groups = hidden / 4u;
     for (var r = 0u; r < 4u; r = r + 1u) {
+    // Uniform control flow around both barriers (see NORM_GEMV_F32): the last
+    // workgroup of a 4096-row projection has rows past 2*inter, and a barrier
+    // inside `if (row < n)` deadlocks wherever warps are scheduled in lockstep.
     let row = wid.x * 32u + warp + 8u * r;
-    if (row < 2u * inter) {
+    let valid = row < 2u * inter;
+    var a0 = 0.0;
+    var a1 = 0.0;
+    var a2 = 0.0;
+    var a3 = 0.0;
+    if (valid) {
         let base = (row % inter) * groups;
         let use_gate = row < inter;
-        var a0 = 0.0;
-        var a1 = 0.0;
-        var a2 = 0.0;
-        var a3 = 0.0;
         for (var g = lane; g < groups; g = g + 32u) {
             let wv = select(up_w[base + g], gate_w[base + g], use_gate);
             let nv = normed[g];
@@ -2009,15 +1561,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
             a2 = a2 + wv.z * nv.z;
             a3 = a3 + wv.w * nv.w;
         }
-        wred[warp][lane] = (a0 + a1) + (a2 + a3);
-        workgroupBarrier();
-        if (lane == 0u) {
-            var sum = 0.0;
-            for (var j = 0u; j < 32u; j = j + 1u) { sum = sum + wred[warp][j]; }
-            y[row] = sum;
-        }
-        workgroupBarrier();
     }
+    wred[warp][lane] = (a0 + a1) + (a2 + a3);
+    workgroupBarrier();
+    if (lane == 0u && valid) {
+        var sum = 0.0;
+        for (var j = 0u; j < 32u; j = j + 1u) { sum = sum + wred[warp][j]; }
+        y[row] = sum;
+    }
+    workgroupBarrier();
     }
 }
 "#;
@@ -2079,13 +1631,20 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 
     let groups = k / 4u;
     for (var r = 0u; r < 4u; r = r + 1u) {
+        // Every lane of the workgroup must reach both barriers. AUDIO_VOCAB is
+        // 2051 = 64 x 32 + 3, so in the last workgroup rows 3..7 of the last
+        // round are out of range; a barrier inside `if (row < n)` is a hard
+        // deadlock wherever the workgroup runs in lockstep (AMD/Intel/Apple).
+        // Out-of-range rows compute nothing and only skip their global store;
+        // in-range rows compute exactly what they did before, in the same order.
         let row = wid.x * 32u + warp + 8u * r;
-        if (row < p[0]) {
+        let valid = row < p[0];
+        var a0 = 0.0;
+        var a1 = 0.0;
+        var a2 = 0.0;
+        var a3 = 0.0;
+        if (valid) {
             let base = row * groups;
-            var a0 = 0.0;
-            var a1 = 0.0;
-            var a2 = 0.0;
-            var a3 = 0.0;
             for (var g = lane; g < groups; g = g + 32u) {
                 let wv = w[base + g];
                 let nv = normed[g];
@@ -2094,15 +1653,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
                 a2 = a2 + wv.z * nv.z;
                 a3 = a3 + wv.w * nv.w;
             }
-            wred[warp][lane] = (a0 + a1) + (a2 + a3);
-            workgroupBarrier();
-            if (lane == 0u) {
-                var sum = 0.0;
-                for (var j = 0u; j < 32u; j = j + 1u) { sum = sum + wred[warp][j]; }
-                y[row] = sum;
-            }
-            workgroupBarrier();
         }
+        wred[warp][lane] = (a0 + a1) + (a2 + a3);
+        workgroupBarrier();
+        if (lane == 0u && valid) {
+            var sum = 0.0;
+            for (var j = 0u; j < 32u; j = j + 1u) { sum = sum + wred[warp][j]; }
+            y[row] = sum;
+        }
+        workgroupBarrier();
     }
 }
 "#;
@@ -2162,19 +1721,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 "#;
 
 // ---- uniform-arena fused decode kernels (ming nn.rs pattern) ----
-// Same math as the storage-params fused kernels above, but the parameter block
-// is a uniform at binding 0 selected by a dynamic offset into the shared arena.
-// That lets a cached bind group be replayed with a fresh params slot per
-// dispatch (no per-dispatch buffer write, no params overwrite when a layer's
-// key repeats inside one batch). Storage bindings shift to 1..
-
-// RMSNorm, uniform params {rows, cols, eps_bits, pad}.
-// Single-token GEMV, uniform params {m, n, k, has_bias}.
-// Fused rope + KV append + decode attention, uniform params
-// {q_rows, kv_rows, head_dim, position, heads, pad0, pad1, pad2}.
-// GEMV + residual, uniform params {n, k, pad0, pad1}.
-// Fused RMSNorm -> gate+up, uniform params {inter, hidden, eps_bits, pad}.
-// Fused silu-mul -> down -> residual, uniform params {inter, hidden, pad0, pad1}.
+// The arena form (uniform params at binding 0 with a dynamic offset, storage at
+// binding 1) has no WGSL left in this file: the FUSED_RMS / FUSED_GEMV /
+// FUSED_QKV_ATTEND / FUSED_GEMV_ADD / FUSED_NORM_GATEUP / FUSED_SILU_DOWN
+// variants were never dispatched - the fused decode paths run the
+// storage-params kernels below through cached bind groups (`kernel_params`) -
+// and they were deleted together with the other dead shaders. `Gpu::arena_layout`
+// and the `gpu_ops::a_*` launchers remain for the next stage's persistent arena.
 //
 // ---- bf16-weight fused decode kernels (storage params, cached bind groups) ----
 // Weights are resident bf16 packed 2-per-u32 (little-endian pairs); activations
@@ -2289,13 +1842,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 
     let groups = k / 8u;
     for (var r = 0u; r < 4u; r = r + 1u) {
+        // Uniform control flow around both barriers (see NORM_GEMV_F32).
         let row = wid.x * 32u + warp + 8u * r;
-        if (row < p[0]) {
+        let valid = row < p[0];
+        var a0 = 0.0;
+        var a1 = 0.0;
+        var a2 = 0.0;
+        var a3 = 0.0;
+        if (valid) {
             let base = row * groups;
-            var a0 = 0.0;
-            var a1 = 0.0;
-            var a2 = 0.0;
-            var a3 = 0.0;
             for (var g = lane; g < groups; g = g + 32u) {
                 let wv = w[base + g];
                 let n0 = normed[g * 2u];
@@ -2305,15 +1860,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
                 a2 = a2 + lo(wv.z) * n1.x + hi(wv.z) * n1.y;
                 a3 = a3 + lo(wv.w) * n1.z + hi(wv.w) * n1.w;
             }
-            wred[warp][lane] = (a0 + a1) + (a2 + a3);
-            workgroupBarrier();
-            if (lane == 0u) {
-                var sum = 0.0;
-                for (var j = 0u; j < 32u; j = j + 1u) { sum = sum + wred[warp][j]; }
-                y[row] = sum;
-            }
-            workgroupBarrier();
         }
+        wred[warp][lane] = (a0 + a1) + (a2 + a3);
+        workgroupBarrier();
+        if (lane == 0u && valid) {
+            var sum = 0.0;
+            for (var j = 0u; j < 32u; j = j + 1u) { sum = sum + wred[warp][j]; }
+            y[row] = sum;
+        }
+        workgroupBarrier();
     }
 }
 "#;
@@ -2417,14 +1972,16 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     // eight banks fighting per load. Now 512 workgroups, 16-byte reads.
     let groups = hidden / 8u;
     for (var r = 0u; r < 4u; r = r + 1u) {
+    // Uniform control flow around both barriers (see NORM_GEMV_F32).
     let row = wid.x * 32u + warp + 8u * r;
-    if (row < 2u * inter) {
+    let valid = row < 2u * inter;
+    var a0 = 0.0;
+    var a1 = 0.0;
+    var a2 = 0.0;
+    var a3 = 0.0;
+    if (valid) {
         let base = (row % inter) * groups;
         let use_gate = row < inter;
-        var a0 = 0.0;
-        var a1 = 0.0;
-        var a2 = 0.0;
-        var a3 = 0.0;
         for (var g = lane; g < groups; g = g + 32u) {
             let wv = select(up_w[base + g], gate_w[base + g], use_gate);
             let n0 = normed[g * 2u];
@@ -2434,15 +1991,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
             a2 = a2 + lo(wv.z) * n1.x + hi(wv.z) * n1.y;
             a3 = a3 + lo(wv.w) * n1.z + hi(wv.w) * n1.w;
         }
-        wred[warp][lane] = (a0 + a1) + (a2 + a3);
-        workgroupBarrier();
-        if (lane == 0u) {
-            var sum = 0.0;
-            for (var j = 0u; j < 32u; j = j + 1u) { sum = sum + wred[warp][j]; }
-            y[row] = sum;
-        }
-        workgroupBarrier();
     }
+    wred[warp][lane] = (a0 + a1) + (a2 + a3);
+    workgroupBarrier();
+    if (lane == 0u && valid) {
+        var sum = 0.0;
+        for (var j = 0u; j < 32u; j = j + 1u) { sum = sum + wred[warp][j]; }
+        y[row] = sum;
+    }
+    workgroupBarrier();
     }
 }
 "#;
@@ -2657,7 +2214,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 // shared tiles) was tried here and measured slower on the P104-100: 44 GFLOP/s
 // against 86 for the simple kernel below, and a single 512x512 GEMV already costs
 // 88 us on this card. Kept the simple kernel; revisit on real hardware.
-
 
 /// Single-token GEMV: one warp per output row, lanes stride over K.
 ///
@@ -2879,202 +2435,6 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
 }
 "#;
 
-/// Tiled causal conv1d for the GPU.
-///
-/// One workgroup owns 64 output channels x 64 timesteps. The input window is
-/// staged in workgroup memory per 32-channel chunk, so each staged value feeds 16
-/// FMAs (4 timesteps x 4 channels per thread) instead of one; the naive kernel let
-/// every output re-read its window from global memory, which is why it ran at
-/// 28 GFLOP/s while cuDNN reaches ~800 GMAC/s on the same card for this shape.
-pub const CONV1D_TILED_GPU: &str = r#"
-// 0=cin 1=cout 2=ks 3=dilation 4=stride 5=pad 6=t_in 7=t_out
-@group(0) @binding(0) var<storage, read> x: array<f32>;
-@group(0) @binding(1) var<storage, read> w: array<f32>;
-@group(0) @binding(2) var<storage, read> b: array<f32>;
-@group(0) @binding(3) var<storage, read_write> y: array<f32>;
-@group(0) @binding(4) var<storage, read> p: array<u32, 8>;
-
-const CT: u32 = 64u;    // output channels per workgroup
-const TT: u32 = 64u;    // timesteps per workgroup
-const CI: u32 = 32u;    // input channels staged at once
-const WIN: u32 = TT + 8u * 9u;   // window: TT + (ks-1)*dilation, dilation <= 9
-
-var<workgroup> stage: array<f32, 32 * 640>;   // [ci][window]
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>,
-        @builtin(local_invocation_index) tid: u32,
-        @builtin(local_invocation_id) lid: vec3<u32>) {
-    let co0 = wid.x * CT;
-    let t0 = wid.y * TT;
-    // 16 threads in y own 4 timesteps each; 16 in x own 4 channels each.
-    let t_base = t0 + lid.y * 4u;
-    let c_base = co0 + lid.x * 4u;
-    let span = (p[2] - 1u) * p[3] + 1u;
-
-    var acc: array<array<f32, 4>, 4>;
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        for (var j = 0u; j < 4u; j = j + 1u) { acc[i][j] = 0.0; }
-    }
-
-    let chunks = (p[0] + CI - 1u) / CI;
-    for (var c0 = 0u; c0 < chunks; c0 = c0 + 1u) {
-        // Stage [ci0..ci0+CI) x [t0*stride - pad .. + TT*stride + span)
-        let win_len = TT * p[4] + span;
-        for (var i = tid; i < CI * win_len; i = i + 256u) {
-            let ci_local = i / win_len;
-            let j = i % win_len;
-            let ci = c0 * CI + ci_local;
-            var value = 0.0;
-            if (ci < p[0]) {
-                let src = i32(t0 * p[4]) + i32(j) - i32(p[5]);
-                if (src >= 0 && src < i32(p[6])) {
-                    value = x[ci * p[6] + u32(src)];
-                }
-            }
-            stage[ci_local * win_len + j] = value;
-        }
-        workgroupBarrier();
-
-        for (var ci_local = 0u; ci_local < CI; ci_local = ci_local + 1u) {
-            let ci = c0 * CI + ci_local;
-            if (ci >= p[0]) { continue; }
-            for (var tap = 0u; tap < p[2]; tap = tap + 1u) {
-                var xv: array<f32, 4>;
-                for (var i = 0u; i < 4u; i = i + 1u) {
-                    xv[i] = stage[ci_local * win_len + (lid.y * 4u + i) * p[4] + tap * p[3]];
-                }
-                for (var j = 0u; j < 4u; j = j + 1u) {
-                    let wv = w[((c_base + j) * p[0] + ci) * p[2] + tap];
-                    for (var i = 0u; i < 4u; i = i + 1u) {
-                        acc[i][j] = acc[i][j] + xv[i] * wv;
-                    }
-                }
-            }
-        }
-        workgroupBarrier();
-    }
-
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        let t = t_base + i;
-        if (t >= p[7]) { continue; }
-        for (var j = 0u; j < 4u; j = j + 1u) {
-            let co = c_base + j;
-            if (co >= p[1]) { continue; }
-            y[co * p[7] + t] = acc[i][j] + b[co];
-        }
-    }
-}
-"#;
-
-/// Pure FMA loop: measures the card's achievable fp32 throughput with no memory
-/// traffic, i.e. the ceiling every other kernel is judged against.
-pub const FMA_PROBE: &str = r#"
-@group(0) @binding(0) var<storage, read_write> out: array<f32>;
-@group(0) @binding(1) var<storage, read> p: array<u32, 2>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    var a = f32(gid.x) * 1e-6 + 1.0;
-    var b = 1.0000001;
-    var c = 0.9999999;
-    var d = 1.0000002;
-    for (var i = 0u; i < p[0]; i = i + 1u) {
-        a = a * b + 0.0000001;
-        b = b * c + 0.0000001;
-        c = c * d + 0.0000001;
-        d = d * a + 0.0000001;
-    }
-    out[gid.x] = a + b + c + d;
-}
-"#;
-
-/// Tiled causal conv1d, channels-last output, **packed weights** `[tap*cin+ci][cout]`.
-///
-/// The weight layout is what makes this fast: with lanes walking `co`, one
-/// vector load per lane covers four consecutive output channels, so a whole warp
-/// touches one contiguous run instead of sixteen cache lines `cin*ks` apart (the
-/// reason the checkpoint-layout kernel measured 27 GFLOP/s while the card does
-/// 2.1 TFLOP/s in a pure FMA loop).
-pub const CONV1D_CL_GPU: &str = r#"
-// 0=cin 1=cout 2=ks 3=dilation 4=stride 5=pad 6=t_in 7=t_out
-@group(0) @binding(0) var<storage, read> x: array<f32>;          // [t_in, cin]
-@group(0) @binding(1) var<storage, read> w: array<f32>;          // [(tap*cin+ci)*cout + co]
-@group(0) @binding(2) var<storage, read> b: array<f32>;
-@group(0) @binding(3) var<storage, read_write> y: array<f32>;    // [t_out, cout]
-@group(0) @binding(4) var<storage, read> p: array<u32, 8>;
-
-const TT: u32 = 64u;   // timesteps per workgroup
-const CT: u32 = 64u;   // channels per workgroup
-const CI: u32 = 16u;   // input channels staged at once
-
-var<workgroup> stage: array<f32, 16 * 640>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>,
-        @builtin(local_invocation_index) tid: u32,
-        @builtin(local_invocation_id) lid: vec3<u32>) {
-    let t0 = wid.x * TT;
-    let co0 = wid.y * CT;
-    let t_base = t0 + lid.y * 4u;
-    let c_base = co0 + lid.x * 4u;
-    let span = (p[2] - 1u) * p[3] + 1u;
-    let win_len = TT * p[4] + span;
-
-    var acc: array<array<f32, 4>, 4>;
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        for (var j = 0u; j < 4u; j = j + 1u) { acc[i][j] = 0.0; }
-    }
-
-    let chunks = (p[0] + CI - 1u) / CI;
-    for (var c0 = 0u; c0 < chunks; c0 = c0 + 1u) {
-        for (var i = tid; i < CI * win_len; i = i + 256u) {
-            let ci_local = i / win_len;
-            let j = i % win_len;
-            let ci = c0 * CI + ci_local;
-            var value = 0.0;
-            if (ci < p[0]) {
-                let src = i32(t0 * p[4]) + i32(j) - i32(p[5]);
-                if (src >= 0 && src < i32(p[6])) {
-                    value = x[u32(src) * p[0] + ci];
-                }
-            }
-            stage[ci_local * win_len + j] = value;
-        }
-        workgroupBarrier();
-
-        for (var ci_local = 0u; ci_local < CI; ci_local = ci_local + 1u) {
-            let ci = c0 * CI + ci_local;
-            if (ci >= p[0]) { continue; }
-            for (var tap = 0u; tap < p[2]; tap = tap + 1u) {
-                var xv: array<f32, 4>;
-                for (var i = 0u; i < 4u; i = i + 1u) {
-                    xv[i] = stage[ci_local * win_len + (lid.y * 4u + i) * p[4] + tap * p[3]];
-                }
-                let wbase = (tap * p[0] + ci) * p[1] + c_base;
-                for (var j = 0u; j < 4u; j = j + 1u) {
-                    let wv = w[wbase + j];   // consecutive lanes read consecutive co
-                    for (var i = 0u; i < 4u; i = i + 1u) {
-                        acc[i][j] = acc[i][j] + xv[i] * wv;
-                    }
-                }
-            }
-        }
-        workgroupBarrier();
-    }
-
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        let t = t_base + i;
-        if (t >= p[7]) { continue; }
-        for (var j = 0u; j < 4u; j = j + 1u) {
-            let co = c_base + j;
-            if (co >= p[1]) { continue; }
-            y[t * p[1] + co] = acc[i][j] + b[co];
-        }
-    }
-}
-"#;
-
 /// Register-blocked channels-last conv: 8 timesteps x 4 channels per thread.
 ///
 /// Weights are read once per eight FMAs (vs once per FMA in the naive kernel), so
@@ -3096,10 +2456,15 @@ const CT: u32 = 64u;
 // worst stride the codec uses (8) a chunk of 4 keeps the staging inside 18 KB of
 // workgroup memory; sizing it for the largest case is what a constant `WIN`
 // silently broke before (shared-memory overrun on strided layers).
-const CI: u32 = 16u;
+// 8 channels per chunk, not 16: `stage` below has to stay inside the WebGPU
+// downlevel limit of 16,384 B of workgroup memory (16 chunks x 320 samples was
+// 20,480 B). The chunk size does not touch the arithmetic - each output still
+// accumulates over ascending ci and ascending tap, only the chunk boundaries
+// move - so the result is bit-identical.
+const CI: u32 = 8u;
 const WIN_MAX: u32 = 128u * 8u + 64u;
 
-var<workgroup> stage: array<f32, 16 * 320>;
+var<workgroup> stage: array<f32, 8 * 320>;
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(workgroup_id) wid: vec3<u32>,
@@ -3280,10 +2645,15 @@ const CT: u32 = 64u;
 // worst stride the codec uses (8) a chunk of 4 keeps the staging inside 18 KB of
 // workgroup memory; sizing it for the largest case is what a constant `WIN`
 // silently broke before (shared-memory overrun on strided layers).
-const CI: u32 = 4u;
+// 3 channels per chunk, not 4: `stage` below has to stay inside the WebGPU
+// downlevel limit of 16,384 B of workgroup memory (4 chunks x 1152 samples was
+// 18,432 B). The chunk size does not touch the arithmetic - each output still
+// accumulates over ascending ci and ascending tap - so the result is
+// bit-identical.
+const CI: u32 = 3u;
 const WIN_MAX: u32 = 128u * 8u + 64u;
 
-var<workgroup> stage: array<f32, 4 * 1152>;
+var<workgroup> stage: array<f32, 3 * 1152>;
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(workgroup_id) wid: vec3<u32>,
@@ -3450,3 +2820,341 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
         }
 }
 "#;
+
+// ---- out-of-place elementwise variants ----
+//
+// These exist so the codec stops paying `dev.copy(x)` (a whole extra tensor
+// pass) before an in-place activation. The arithmetic is character-for-character
+// the in-place kernel's, so the result is bit-identical.
+
+/// `dst = clamp(src, -1, 1)`: `wav.clamp(min=-1, max=1)` of the reference.
+pub const CLAMP_F32: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> y: array<f32>;
+@group(0) @binding(2) var<storage, read> p: array<u32, 1>;
+
+@compute @workgroup_size(128)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 128u;
+    if (i >= p[0]) { return; }
+    y[i] = clamp(x[i], -1.0, 1.0);
+}
+"#;
+
+/// SnakeBeta out of place, `[channels, time]` (see [`SNAKE_BETA_F32`] for the
+/// arithmetic: alpha/beta arrive pre-exp'ed).
+pub const SNAKE_BETA_F32_OUT: &str = r#"
+// 0=channels 1=time
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> alpha: array<f32>;
+@group(0) @binding(2) var<storage, read> beta: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 2>;
+
+@compute @workgroup_size(128)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let idx = gid.x + gid.y * nwg.x * 128u;
+    if (idx >= p[0] * p[1]) { return; }
+    let c = idx / p[1];
+    let v = x[idx];
+    let s = sin(v * alpha[c]);
+    y[idx] = v + s * s / beta[c];
+}
+"#;
+
+/// SnakeBeta out of place, channels-last `[time, channels]` (see
+/// [`SNAKE_BETA_CL_F32`]).
+pub const SNAKE_BETA_CL_F32_OUT: &str = r#"
+// 0=time 1=channels
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> alpha: array<f32>;
+@group(0) @binding(2) var<storage, read> beta: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 2>;
+
+@compute @workgroup_size(128)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let idx = gid.x + gid.y * nwg.x * 128u;
+    if (idx >= p[0] * p[1]) { return; }
+    let c = idx % p[1];
+    let v = x[idx];
+    let s = sin(v * alpha[c]);
+    y[idx] = v + s * s / beta[c];
+}
+"#;
+
+/// Replicate pad of a `[channels, time]` tensor: `dst[c, pad + t] = src[c, t]`,
+/// with the `pad` slots on the left copied from sample 0 and the `tail` slots on
+/// the right copied from sample `time - 1`.
+///
+/// This is the codec's one `pad_mode="replicate"` module (`decoder.downsample`).
+/// Doing it on the card keeps the 512 x 43 x 4-byte activation there: the host
+/// round trip used to download the whole tensor, pad it and upload it again.
+pub const REPLICATE_PAD_F32: &str = r#"
+// 0=channels 1=time 2=pad 3=tail
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> y: array<f32>;
+@group(0) @binding(2) var<storage, read> p: array<u32, 4>;
+
+@compute @workgroup_size(128)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let channels = p[0];
+    let time = p[1];
+    let pad = p[2];
+    let tail = p[3];
+    let padded = time + pad + tail;
+    let i = gid.x + gid.y * nwg.x * 128u;
+    if (i >= channels * padded) { return; }
+    let c = i / padded;
+    let slot = i % padded;
+    // Left pad replicates sample 0, right tail replicates the last sample.
+    var t = 0u;
+    if (slot >= pad) { t = slot - pad; }
+    if (t >= time) { t = time - 1u; }
+    y[i] = x[c * time + t];
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// Shader registry
+// ---------------------------------------------------------------------------
+
+/// Every WGSL source in this file, by Rust constant name.
+///
+/// The GPU self-check (`src/bin/gpu_check.rs`) validates each entry with Naga,
+/// asserts the 16 KiB workgroup-memory limit and looks for a `workgroupBarrier()`
+/// under divergent control flow; the pipeline cache fingerprints the whole set so
+/// a stale `.pipeline_cache` from an older shader set is never loaded.
+///
+/// A unit test (`tests::registry_is_complete`) parses this file and fails if a
+/// `pub const ... : &str` is missing here, so the list cannot silently rot.
+pub const ALL_SHADERS: &[(&str, &str)] = &[
+    ("RESIDUAL_F32", RESIDUAL_F32),
+    ("LINEAR_F32", LINEAR_F32),
+    ("LINEAR_ROW_F32", LINEAR_ROW_F32),
+    ("CONV1D_F32", CONV1D_F32),
+    ("SNAKE_BETA_F32", SNAKE_BETA_F32),
+    ("SNAKE_BETA_CL_F32", SNAKE_BETA_CL_F32),
+    ("ADD_F32", ADD_F32),
+    ("GATHER_SUM_F32", GATHER_SUM_F32),
+    ("TRANSPOSE_F32", TRANSPOSE_F32),
+    ("TRANSPOSE_TILED_F32", TRANSPOSE_TILED_F32),
+    ("RMS_NORM_F32", RMS_NORM_F32),
+    ("LAYER_NORM_F32", LAYER_NORM_F32),
+    ("SILU_MUL_F32", SILU_MUL_F32),
+    ("SCALE_COLS_F32", SCALE_COLS_F32),
+    ("ADD_SCALED_F32", ADD_SCALED_F32),
+    ("ROPE_F32", ROPE_F32),
+    ("ATTENTION_F32", ATTENTION_F32),
+    ("CONV1D_DW_F32", CONV1D_DW_F32),
+    ("CONV_TRANSPOSE_F32", CONV_TRANSPOSE_F32),
+    ("PHASED_INTERLEAVE_F32", PHASED_INTERLEAVE_F32),
+    ("GELU_F32", GELU_F32),
+    ("COPY_RANGE_F32", COPY_RANGE_F32),
+    ("FILL_F32", FILL_F32),
+    ("COPY_F32", COPY_F32),
+    ("QKV_ATTEND_F32", QKV_ATTEND_F32),
+    ("CONV1D_REG8_F32", CONV1D_REG8_F32),
+    ("GEMV_ADD_F32", GEMV_ADD_F32),
+    ("NORM_GATEUP_F32", NORM_GATEUP_F32),
+    ("NORM_GEMV_F32", NORM_GEMV_F32),
+    ("SILU_DOWN_F32", SILU_DOWN_F32),
+    ("GEMV_BF16_F32", GEMV_BF16_F32),
+    ("NORM_GEMV_BF16_F32", NORM_GEMV_BF16_F32),
+    ("GEMV_ADD_BF16_F32", GEMV_ADD_BF16_F32),
+    ("NORM_GATEUP_BF16_F32", NORM_GATEUP_BF16_F32),
+    ("SILU_DOWN_BF16_F32", SILU_DOWN_BF16_F32),
+    ("WRITE_ROWS_F32", WRITE_ROWS_F32),
+    ("ATTENTION_DECODE_F32", ATTENTION_DECODE_F32),
+    ("ROPE_TABLED_F32", ROPE_TABLED_F32),
+    ("REPEAT_KV_F32", REPEAT_KV_F32),
+    ("ELU_F32", ELU_F32),
+    ("GEMV_F32", GEMV_F32),
+    ("EMBED_SUM_F32", EMBED_SUM_F32),
+    ("SAMPLE_TOPK_F32", SAMPLE_TOPK_F32),
+    ("CONV1D_REG_GPU", CONV1D_REG_GPU),
+    ("CONV1D_REG_GPU_STRIDED", CONV1D_REG_GPU_STRIDED),
+    ("CLAMP_F32", CLAMP_F32),
+    ("SNAKE_BETA_F32_OUT", SNAKE_BETA_F32_OUT),
+    ("SNAKE_BETA_CL_F32_OUT", SNAKE_BETA_CL_F32_OUT),
+    ("REPLICATE_PAD_F32", REPLICATE_PAD_F32),
+];
+
+/// FNV-1a over every shader source, in registry order.
+///
+/// Part of the pipeline-cache file name: a cache built from a different shader
+/// set must never be loaded, and the driver is not asked to notice.
+pub fn source_fingerprint() -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (name, source) in ALL_SHADERS {
+        for byte in name.as_bytes().iter().chain(source.as_bytes()) {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Bytes of `var<workgroup>` storage one shader declares.
+///
+/// WebGPU's downlevel minimum is 16,384 B; exceeding it fails pipeline creation
+/// on 16 KiB adapters (some Apple/Mali/Adreno parts) instead of anywhere near
+/// the code the author would look at. Walked straight off the Naga module so a
+/// new `var<workgroup>` cannot be missed by a text search.
+pub fn workgroup_bytes(source: &str) -> Result<u32, String> {
+    let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
+    let mut total = 0u32;
+    for (_, var) in module.global_variables.iter() {
+        if var.space != naga::AddressSpace::WorkGroup {
+            continue;
+        }
+        total += type_size(&module.types, var.ty)?;
+    }
+    Ok(total)
+}
+
+fn scalar_bytes(scalar: naga::Scalar) -> u32 {
+    u32::from(scalar.width) / 8
+}
+
+/// Size of one value of `ty`, `array` extents included.
+fn type_size(
+    types: &naga::UniqueArena<naga::Type>,
+    ty: naga::Handle<naga::Type>,
+) -> Result<u32, String> {
+    use naga::TypeInner as I;
+    Ok(match &types[ty].inner {
+        I::Scalar(scalar) => scalar_bytes(*scalar),
+        I::Atomic(scalar) => scalar_bytes(*scalar),
+        I::Vector { size, scalar } => scalar_bytes(*scalar) * u32::from(*size),
+        I::Matrix {
+            columns,
+            rows,
+            scalar,
+        } => {
+            let rows = u32::from(*rows) + (u32::from(*rows) & 1);
+            scalar_bytes(*scalar) * rows * u32::from(*columns)
+        }
+        I::Array { size, stride, .. } => {
+            let n = match size {
+                naga::ArraySize::Constant(n) => u32::from(*n),
+                other => return Err(format!("workgroup array of {other:?} is not a constant")),
+            };
+            n * (*stride)
+        }
+        I::Struct { members, span } => {
+            let mut end = 0u32;
+            for member in members {
+                end = end.max(member.offset + type_size(types, member.ty)?);
+            }
+            end.max(*span)
+        }
+        other => return Err(format!("workgroup memory of type {other:?} is not handled")),
+    })
+}
+
+/// Parse + validate one WGSL source the way `gpu_check` does.
+///
+/// `Capabilities` include `SUBGROUP` and `SHADER_FLOAT16` so the stage 2/3
+/// shaders this repo will grow also validate here instead of only on hardware
+/// that supports them.
+pub fn validate_wgsl(source: &str) -> Result<(), String> {
+    let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::SHADER_FLOAT16
+            | naga::valid::Capabilities::SUBGROUP
+            | naga::valid::Capabilities::SUBGROUP_BARRIER,
+    );
+    validator
+        .validate(&module)
+        .map(|_| ())
+        .map_err(|e| e.emit_to_string(source))
+}
+
+/// Line numbers (1-based) of `workgroupBarrier()` calls that sit inside a
+/// branch some invocations of the same workgroup may not take.
+///
+/// The rule that matters: a barrier must be in *uniform* control flow. The
+/// cheap, conservative test below flags a barrier that appears inside a block
+/// opened by an `if` whose condition mentions a per-invocation value
+/// (`row`, `lane`, `tid`, `gid`, `lid`, `idx`, `i`, `t`, `j`, ...) or whose
+/// block is inside another such block. It is deliberately over-eager: a false
+/// positive costs one comment, a false negative hangs a driver.
+pub fn divergent_barriers(source: &str) -> Vec<usize> {
+    // Condition-local names that differ between invocations of one workgroup.
+    const PER_INVOCATION: &[&str] = &[
+        "row",
+        "lane",
+        "tid",
+        "lid",
+        "gid",
+        "idx",
+        "local_invocation",
+        "j",
+        "i ",
+        "i<",
+        "i)",
+        "t ",
+        "t<",
+        "t)",
+        "k ",
+        "kk",
+        "c ",
+        "c2",
+        "c3",
+        "q ",
+        "slot",
+        "warp",
+        "channel",
+    ];
+    let mut hits = Vec::new();
+    // Stack of (depth, opened-by-a-divergent-if).
+    let mut stack: Vec<(i32, bool)> = vec![(0, false)];
+    let mut depth: i32 = 0;
+    for (number, raw) in source.lines().enumerate() {
+        let line = raw.trim();
+        if line.starts_with("//") {
+            continue;
+        }
+        // Workgroup-level uniformity helpers: `if (lane == 0u)` guards a block
+        // that no barrier may sit in, so the divergent flag is what we want.
+        let opens_if =
+            line.starts_with("if ") || line.starts_with("if(") || line.starts_with("} else if");
+        let mut divergent_here = false;
+        if opens_if {
+            if let Some(cond) = line.split("if").nth(1) {
+                let cond = cond.trim_start();
+                if PER_INVOCATION.iter().any(|name| cond.contains(name)) {
+                    divergent_here = true;
+                }
+            }
+        }
+        let current_divergent = stack.last().map(|(_, d)| *d).unwrap_or(false) || divergent_here;
+        if line.contains("workgroupBarrier") && current_divergent {
+            hits.push(number + 1);
+        }
+        let opened = line.matches('{').count() as i32;
+        let closed = line.matches('}').count() as i32;
+        for _ in 0..opened.max(0) {
+            // A brace that opens on this line inherits this line's divergence.
+            stack.push((depth, current_divergent));
+            depth += 1;
+        }
+        for _ in 0..closed.max(0) {
+            if stack.len() > 1 {
+                stack.pop();
+                depth -= 1;
+            }
+        }
+    }
+    hits
+}
+
+/// `true` when the source contains a WGSL `enable subgroups;` directive, which
+/// Naga rejects (wgpu 30 enables subgroup operations through `Features`).
+pub fn has_subgroups_directive(source: &str) -> bool {
+    source
+        .lines()
+        .any(|line| line.trim().replace(' ', "") == "enablesubgroups;")
+}

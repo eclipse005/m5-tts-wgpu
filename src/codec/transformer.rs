@@ -57,37 +57,37 @@ fn layer(codec: &Codec, w: &LayerWeights, x: &Tensor, frames: usize) -> Result<T
     let inter = cfg.intermediate_size;
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
 
-    let mut normed = dev.zeros([frames, hidden])?;
+    let mut normed = dev.uninit([frames, hidden])?;
     ops::rms_norm(dev, x, &w.input_norm, &mut normed, cfg.rms_norm_eps)?;
 
-    let mut q = dev.zeros([frames, q_dim])?;
-    let mut k = dev.zeros([frames, q_dim])?;
-    let mut v = dev.zeros([frames, q_dim])?;
+    let mut q = dev.uninit([frames, q_dim])?;
+    let mut k = dev.uninit([frames, q_dim])?;
+    let mut v = dev.uninit([frames, q_dim])?;
     ops::linear(dev, &normed, &w.q, None, &mut q)?;
     ops::linear(dev, &normed, &w.k, None, &mut k)?;
     ops::linear(dev, &normed, &w.v, None, &mut v)?;
     ops::rope(dev, &mut q, cfg.num_attention_heads, cfg.head_dim, cfg.rope_theta)?;
     ops::rope(dev, &mut k, cfg.num_attention_heads, cfg.head_dim, cfg.rope_theta)?;
 
-    let mut attended = dev.zeros([frames, q_dim])?;
+    let mut attended = dev.uninit([frames, q_dim])?;
     ops::attention(dev, &q, &k, &v, &mut attended, cfg.num_attention_heads, cfg.head_dim,
                    cfg.sliding_window)?;
-    let mut projected = dev.zeros([frames, hidden])?;
+    let mut projected = dev.uninit([frames, hidden])?;
     ops::linear(dev, &attended, &w.o, None, &mut projected)?;
-    let mut x1 = dev.zeros([frames, hidden])?;
+    let mut x1 = dev.uninit([frames, hidden])?;
     ops::add_scaled(dev, x, &projected, &w.attn_scale, &mut x1)?;
 
-    let mut normed2 = dev.zeros([frames, hidden])?;
+    let mut normed2 = dev.uninit([frames, hidden])?;
     ops::rms_norm(dev, &x1, &w.post_norm, &mut normed2, cfg.rms_norm_eps)?;
-    let mut gate = dev.zeros([frames, inter])?;
-    let mut up = dev.zeros([frames, inter])?;
+    let mut gate = dev.uninit([frames, inter])?;
+    let mut up = dev.uninit([frames, inter])?;
     ops::linear(dev, &normed2, &w.gate, None, &mut gate)?;
     ops::linear(dev, &normed2, &w.up, None, &mut up)?;
-    let mut act = dev.zeros([frames, inter])?;
+    let mut act = dev.uninit([frames, inter])?;
     ops::silu_mul(dev, &gate, &up, &mut act)?;
-    let mut mlp = dev.zeros([frames, hidden])?;
+    let mut mlp = dev.uninit([frames, hidden])?;
     ops::linear(dev, &act, &w.down, None, &mut mlp)?;
-    let mut out = dev.zeros([frames, hidden])?;
+    let mut out = dev.uninit([frames, hidden])?;
     ops::add_scaled(dev, &x1, &mlp, &w.mlp_scale, &mut out)?;
     Ok(out)
 }
@@ -101,7 +101,7 @@ impl Codec {
 
         let in_weight = self.tensor("decoder.pre_transformer.input_proj.weight", [cfg.hidden_size, latent])?;
         let in_bias = self.vector("decoder.pre_transformer.input_proj.bias", cfg.hidden_size)?;
-        let mut hidden = dev.zeros([frames, cfg.hidden_size])?;
+        let mut hidden = dev.uninit([frames, cfg.hidden_size])?;
         ops::linear(dev, x, &in_weight, Some(&in_bias), &mut hidden)?;
 
         for index in 0..cfg.num_hidden_layers {
@@ -110,11 +110,11 @@ impl Codec {
         }
 
         let norm = self.vector("decoder.pre_transformer.norm.weight", cfg.hidden_size)?;
-        let mut normed = dev.zeros([frames, cfg.hidden_size])?;
+        let mut normed = dev.uninit([frames, cfg.hidden_size])?;
         ops::rms_norm(dev, &hidden, &norm, &mut normed, cfg.rms_norm_eps)?;
         let out_weight = self.tensor("decoder.pre_transformer.output_proj.weight", [latent, cfg.hidden_size])?;
         let out_bias = self.vector("decoder.pre_transformer.output_proj.bias", latent)?;
-        let mut out = dev.zeros([frames, latent])?;
+        let mut out = dev.uninit([frames, latent])?;
         ops::linear(dev, &normed, &out_weight, Some(&out_bias), &mut out)?;
         Ok(out)
     }

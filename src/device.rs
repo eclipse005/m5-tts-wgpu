@@ -20,16 +20,22 @@ pub enum Device {
 }
 
 impl Device {
-    /// `auto` (the default), `cpu` or `gpu`.
+    /// `auto` (the default), `cpu`, `gpu`/`cuda`, or an adapter spec.
     ///
     /// `auto` takes the GPU when one is usable and falls back to the hand-written
     /// CPU backend otherwise, saying why: a machine without a working adapter should
     /// still synthesise, only slower. `cuda` is accepted as an alias for `gpu`
     /// because that is what the reference implementation calls its devices.
+    ///
+    /// Adapter specs (all case-insensitive): `vulkan`, `vulkan:1`, `metal`,
+    /// `metal:0`, `gl`, `gl:0`, `#2` (global adapter index) and any adapter-name
+    /// substring. A GPU spec that matches nothing is an error listing what is
+    /// there - it never silently falls back, because picking a different card
+    /// than the one asked for is how a benchmark becomes a lie.
     pub fn open(spec: &str) -> Result<Self> {
-        match spec {
+        let lower = spec.trim().to_lowercase();
+        match lower.as_str() {
             "cpu" => Ok(Device::Cpu),
-            "gpu" | "cuda" => Ok(Device::Gpu(Rc::new(Gpu::new(None)?))),
             "auto" => match Gpu::new(None) {
                 Ok(gpu) => Ok(Device::Gpu(Rc::new(gpu))),
                 Err(err) => {
@@ -37,7 +43,9 @@ impl Device {
                     Ok(Device::Cpu)
                 }
             },
-            other => bail!("unknown device {other:?}; use auto, cpu or gpu"),
+            _ => Ok(Device::Gpu(Rc::new(Gpu::new(Some(spec)).map_err(
+                |err| anyhow::anyhow!("open adapter {spec:?}: {err:#}"),
+            )?))),
         }
     }
 
@@ -63,14 +71,22 @@ impl Device {
     /// Allocate a tensor with the given 2-D shape and copy `data` in.
     pub fn tensor(&self, shape: [usize; 2], data: &[f32]) -> Result<Tensor> {
         if data.len() != shape[0] * shape[1] {
-            bail!("tensor {:?} needs {} values, got {}", shape, shape[0] * shape[1], data.len());
+            bail!(
+                "tensor {:?} needs {} values, got {}",
+                shape,
+                shape[0] * shape[1],
+                data.len()
+            );
         }
         Ok(match self {
-            Device::Gpu(gpu) => Tensor::Gpu(GpuBuffer {
-                raw: gpu.upload_pooled(data),
-                gpu: Rc::clone(gpu),
-                owned: true,
-            }, shape),
+            Device::Gpu(gpu) => Tensor::Gpu(
+                GpuBuffer {
+                    raw: gpu.upload_pooled(data),
+                    gpu: Rc::clone(gpu),
+                    owned: true,
+                },
+                shape,
+            ),
             Device::Cpu => Tensor::Cpu(data.to_vec(), shape),
         })
     }
@@ -80,14 +96,22 @@ impl Device {
     /// no later tensor can inherit their read-only usage history.
     pub fn tensor_fresh(&self, shape: [usize; 2], data: &[f32]) -> Result<Tensor> {
         if data.len() != shape[0] * shape[1] {
-            bail!("tensor_fresh {:?} needs {} values, got {}", shape, shape[0] * shape[1], data.len());
+            bail!(
+                "tensor_fresh {:?} needs {} values, got {}",
+                shape,
+                shape[0] * shape[1],
+                data.len()
+            );
         }
         Ok(match self {
-            Device::Gpu(gpu) => Tensor::Gpu(GpuBuffer {
-                raw: gpu.upload("tensor-fresh", data),
-                gpu: Rc::clone(gpu),
-                owned: false,
-            }, shape),
+            Device::Gpu(gpu) => Tensor::Gpu(
+                GpuBuffer {
+                    raw: gpu.upload("tensor-fresh", data),
+                    gpu: Rc::clone(gpu),
+                    owned: false,
+                },
+                shape,
+            ),
             Device::Cpu => Tensor::Cpu(data.to_vec(), shape),
         })
     }
@@ -100,26 +124,57 @@ impl Device {
     /// nothing. CPU: `vec![0.0; n]` is an `alloc_zeroed`, so the OS hands out
     /// lazily committed zero pages and the page faults land inside whatever
     /// writes them first.
+    ///
+    /// Prefer [`Device::uninit`] wherever the producing kernel writes every
+    /// element: this call then costs a `FILL_F32` dispatch (and, at codec block
+    /// sizes, a full 72 MB device write) that the next kernel immediately
+    /// overwrites.
     pub fn zeros(&self, shape: [usize; 2]) -> Result<Tensor> {
         match self {
             Device::Cpu => Ok(Tensor::Cpu(vec![0.0; shape[0] * shape[1]], shape)),
             Device::Gpu(gpu) => {
                 let len = shape[0] * shape[1];
-                let tensor = Tensor::Gpu(GpuBuffer {
-                    raw: gpu.take_pooled(len),
-                    gpu: Rc::clone(gpu),
-                    owned: true,
-                }, shape);
+                let tensor = Tensor::Gpu(
+                    GpuBuffer {
+                        raw: gpu.take_pooled(len),
+                        gpu: Rc::clone(gpu),
+                        owned: true,
+                    },
+                    shape,
+                );
                 crate::gpu_ops::fill(gpu, tensor.gpu_buffer()?, len, 0.0);
                 Ok(tensor)
             }
         }
     }
 
+    /// A scratch tensor with no initialisation.
+    ///
+    /// Only for callers whose very next op writes *every* element of the tensor
+    /// (a full `linear` / `rms_norm` / `add` / `conv` / `attention` output). The
+    /// GPU path takes a pooled buffer and dispatches nothing; the CPU path still
+    /// zeroes, because `Vec` has no uninitialised form that is safe to read and a
+    /// single `alloc_zeroed` is cheaper there than tracking it.
+    pub fn uninit(&self, shape: [usize; 2]) -> Result<Tensor> {
+        match self {
+            Device::Cpu => Ok(Tensor::Cpu(vec![0.0; shape[0] * shape[1]], shape)),
+            Device::Gpu(gpu) => Ok(Tensor::Gpu(
+                GpuBuffer {
+                    raw: gpu.take_pooled(shape[0] * shape[1]),
+                    gpu: Rc::clone(gpu),
+                    owned: true,
+                },
+                shape,
+            )),
+        }
+    }
+
     /// Copy a tensor back to the host.
     pub fn read(&self, tensor: &Tensor) -> Result<Vec<f32>> {
         match (self, tensor) {
-            (Device::Gpu(gpu), Tensor::Gpu(buffer, shape)) => Ok(gpu.download(&buffer.raw, shape[0] * shape[1])),
+            (Device::Gpu(gpu), Tensor::Gpu(buffer, shape)) => {
+                Ok(gpu.download(&buffer.raw, shape[0] * shape[1]))
+            }
             (Device::Cpu, Tensor::Cpu(data, _)) => Ok(data.clone()),
             _ => bail!("tensor was created on a different device"),
         }
@@ -157,7 +212,10 @@ impl Device {
                 buffer: Some(gpu.upload_u32("tokens", values)),
                 data: values.to_vec(),
             },
-            Device::Cpu => Tokens { buffer: None, data: values.to_vec() },
+            Device::Cpu => Tokens {
+                buffer: None,
+                data: values.to_vec(),
+            },
         })
     }
 
@@ -177,11 +235,14 @@ impl Device {
         // GPU: the copy overwrites every element, so skip the zero fill that
         // `zeros` would dispatch first.
         let mut out = match self {
-            Device::Gpu(gpu) => Tensor::Gpu(GpuBuffer {
-                raw: gpu.take_pooled(tensor.numel()),
-                gpu: Rc::clone(gpu),
-                owned: true,
-            }, tensor.shape()),
+            Device::Gpu(gpu) => Tensor::Gpu(
+                GpuBuffer {
+                    raw: gpu.take_pooled(tensor.numel()),
+                    gpu: Rc::clone(gpu),
+                    owned: true,
+                },
+                tensor.shape(),
+            ),
             Device::Cpu => Tensor::Cpu(vec![0.0; tensor.numel()], tensor.shape()),
         };
         match (self, tensor, &mut out) {
@@ -249,18 +310,22 @@ pub struct GpuBuffer {
 impl GpuBuffer {
     /// A fresh Tensor handle sharing this pooled buffer (cheap: handle clone).
     pub fn tensor(&self, shape: [usize; 2]) -> Tensor {
-        Tensor::Gpu(GpuBuffer {
-            raw: self.raw.clone(),
-            gpu: Rc::clone(&self.gpu),
-            owned: false,
-        }, shape)
+        Tensor::Gpu(
+            GpuBuffer {
+                raw: self.raw.clone(),
+                gpu: Rc::clone(&self.gpu),
+                owned: false,
+            },
+            shape,
+        )
     }
 }
 
 impl Drop for GpuBuffer {
     fn drop(&mut self) {
         if self.owned {
-            self.gpu.recycle_on_drop(self.raw.size() as usize / 4, self.raw.clone());
+            self.gpu
+                .recycle_on_drop(self.raw.size() as usize / 4, self.raw.clone());
         }
     }
 }

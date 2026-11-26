@@ -8,11 +8,404 @@
 use anyhow::{bail, Context, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use wgpu::util::DeviceExt;
 use wgpu::{BindGroupEntry, Buffer, BufferUsages, Device, Queue};
 
 /// The wgpu buffer handle, re-exported for the model crates.
 pub use wgpu::Buffer as WgpuBuffer;
+
+// ---------------------------------------------------------------------------
+// Adapter capability reporting
+// ---------------------------------------------------------------------------
+
+/// Subgroup width class of an adapter.
+///
+/// The width is never assumed: a kernel that hard-codes 32 is wrong on AMD GCN
+/// (64), Intel Xe (8/16) and Apple (32 but a different feature set), so the
+/// device reports which class it is in and kernels pick a variant from that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubgroupTier {
+    /// Fixed 32-lane subgroups (NVIDIA, AMD RDNA, Apple, Intel Arc).
+    Warp32,
+    /// Fixed 64-lane subgroups (AMD GCN/Vega).
+    Wave64,
+    /// A range the kernel cannot pin down; shared-memory reductions only.
+    Generic,
+    /// No subgroup operations at all.
+    None,
+}
+
+impl SubgroupTier {
+    pub fn of(min: u32, max: u32, has_subgroup: bool) -> Self {
+        if !has_subgroup || max == 0 {
+            return SubgroupTier::None;
+        }
+        match (min, max) {
+            (32, 32) => SubgroupTier::Warp32,
+            (64, 64) => SubgroupTier::Wave64,
+            _ => SubgroupTier::Generic,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubgroupTier::Warp32 => "warp32",
+            SubgroupTier::Wave64 => "wave64",
+            SubgroupTier::Generic => "generic",
+            SubgroupTier::None => "none",
+        }
+    }
+}
+
+/// Everything the kernels may need to know about the adapter they run on.
+///
+/// Filled in once at device creation. Stage 2/3 choose kernels from these fields
+/// (`subgroup_tier`, `has_f16`), and `gpu_check` prints them so a bug report
+/// carries the hardware contract with it.
+#[derive(Clone, Debug)]
+pub struct DeviceCaps {
+    pub name: String,
+    pub backend: &'static str,
+    pub device_type: String,
+    pub vendor: u32,
+    pub device: u32,
+    pub driver: String,
+    pub driver_info: String,
+    /// `AdapterInfo::subgroup_min_size` (wgpu 30 puts these on `AdapterInfo`,
+    /// not on `Limits`).
+    pub subgroup_min: u32,
+    pub subgroup_max: u32,
+    pub subgroup_tier: SubgroupTier,
+    pub has_subgroup: bool,
+    pub has_f16: bool,
+    pub has_pipeline_cache: bool,
+    pub max_compute_workgroup_storage_size: u32,
+    /// `min(max_storage_buffer_binding_size, max_buffer_size)` (u64 in wgpu 30).
+    pub effective_max_binding: u64,
+    pub max_compute_workgroups_per_dimension: u32,
+}
+
+impl DeviceCaps {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} ({}, {}) | subgroup {}..{} {} | f16 {} | pipeline_cache {} | wg storage {} B | max binding {:.0} MiB | {} workgroups/dim",
+            self.name, self.backend, self.device_type,
+            self.subgroup_min, self.subgroup_max, self.subgroup_tier.label(),
+            self.has_f16, self.has_pipeline_cache,
+            self.max_compute_workgroup_storage_size,
+            self.effective_max_binding as f64 / (1024.0 * 1024.0),
+            self.max_compute_workgroups_per_dimension,
+        )
+    }
+}
+
+fn device_type_label(kind: wgpu::DeviceType) -> &'static str {
+    match kind {
+        wgpu::DeviceType::DiscreteGpu => "discrete",
+        wgpu::DeviceType::IntegratedGpu => "integrated",
+        wgpu::DeviceType::VirtualGpu => "virtual",
+        wgpu::DeviceType::Cpu => "cpu",
+        wgpu::DeviceType::Other => "other",
+    }
+}
+
+/// Which adapter to take, decoded from `--device`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdapterRequest {
+    /// Restrict to one graphics API (`None` = any of Vulkan/Metal/GL).
+    pub api: Option<wgpu::Backend>,
+    /// Index within the API's own adapter list.
+    pub api_index: usize,
+    /// Position in the global, ranked adapter list (`#2`).
+    pub global_index: Option<usize>,
+    /// Case-insensitive substring of the adapter name.
+    pub name: Option<String>,
+}
+
+/// Parse a `--device` spelling that names an adapter.
+///
+/// `gpu` and `cuda` mean "the best adapter"; `vulkan`, `vulkan:1`, `metal`,
+/// `gl:0`, `#2` and a plain name substring all narrow it down. Pure function so
+/// the parser can be unit-tested without a GPU.
+pub fn parse_adapter_spec(spec: &str) -> Result<AdapterRequest> {
+    let lower = spec.trim().to_lowercase();
+    if lower.is_empty() {
+        bail!("--device needs a value: auto, cpu, gpu, vulkan[:N], metal[:N], gl[:N], #N or an adapter name substring");
+    }
+    if let Some(rest) = lower.strip_prefix('#') {
+        let index: usize = rest
+            .parse()
+            .map_err(|_| anyhow::anyhow!("#N takes an adapter index, got {spec:?}"))?;
+        return Ok(AdapterRequest {
+            global_index: Some(index),
+            ..Default::default()
+        });
+    }
+    let (api_part, index_part) = match lower.split_once(':') {
+        Some((api, index)) => (api, Some(index)),
+        None => (lower.as_str(), None),
+    };
+    let api = match api_part {
+        "gpu" | "cuda" => None,
+        "vulkan" => Some(wgpu::Backend::Vulkan),
+        "metal" => Some(wgpu::Backend::Metal),
+        "gl" | "gles" | "opengl" => Some(wgpu::Backend::Gl),
+        // Not an API name: treat the whole spec as a name substring.
+        _ => {
+            return Ok(AdapterRequest {
+                name: Some(lower),
+                ..Default::default()
+            });
+        }
+    };
+    let api_index = match index_part {
+        None => 0,
+        Some(text) => text
+            .parse()
+            .map_err(|_| anyhow::anyhow!("{api_part}:N takes an adapter index, got {spec:?}"))?,
+    };
+    Ok(AdapterRequest {
+        api,
+        api_index,
+        global_index: None,
+        // `gpu`, `cuda`, `vulkan`, `vulkan:0`, `metal`, `gl` all mean "that
+        // API's adapter N"; only a non-API word becomes a name filter.
+        name: None,
+    })
+}
+
+/// Order graphics APIs for this OS: Metal first on macOS, Vulkan first
+/// everywhere else. DX12 stays disabled in `Cargo.toml` on purpose.
+pub fn api_rank(backend: wgpu::Backend) -> u8 {
+    let mac = cfg!(target_os = "macos") || cfg!(target_os = "ios");
+    match backend {
+        wgpu::Backend::Vulkan => {
+            if mac {
+                1
+            } else {
+                0
+            }
+        }
+        wgpu::Backend::Metal => {
+            if mac {
+                0
+            } else {
+                1
+            }
+        }
+        wgpu::Backend::Gl => 2,
+        _ => 3,
+    }
+}
+
+/// Discrete before integrated before virtual before CPU: the LM decode is
+/// latency bound and the codec is ~300 GFLOP, so the fastest device wins over
+/// the first one enumerated.
+pub fn device_type_rank(kind: wgpu::DeviceType) -> u8 {
+    match kind {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Cpu => 3,
+        wgpu::DeviceType::Other => 4,
+    }
+}
+
+fn instance_backends() -> wgpu::Backends {
+    wgpu::Backends::VULKAN | wgpu::Backends::GL | wgpu::Backends::METAL
+}
+
+fn enumerate_adapters() -> Result<Vec<wgpu::Adapter>> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = instance_backends();
+    let backends = desc.backends;
+    let instance = wgpu::Instance::new(desc);
+    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    if adapters.is_empty() {
+        bail!("no wgpu adapter (Vulkan/GL/Metal) found");
+    }
+    Ok(adapters)
+}
+
+/// Ranked adapter list: `(rank, adapter)`, best first.
+fn ranked_adapters(mut adapters: Vec<wgpu::Adapter>) -> Vec<wgpu::Adapter> {
+    adapters.sort_by_key(|adapter| {
+        let info = adapter.get_info();
+        (api_rank(info.backend), device_type_rank(info.device_type))
+    });
+    adapters
+}
+
+/// Adapter list in the order `#N` and `<api>:N` index them, for error messages.
+fn adapter_catalogue(adapters: &[wgpu::Adapter]) -> String {
+    let mut out = String::new();
+    for (index, adapter) in adapters.iter().enumerate() {
+        let info = adapter.get_info();
+        out.push_str(&format!(
+            "\n  #{index} {} ({}, {})",
+            info.name,
+            backend_name(info.backend),
+            device_type_label(info.device_type),
+        ));
+    }
+    out
+}
+
+fn no_such_adapter(spec: &str, adapters: &[wgpu::Adapter]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "no adapter matches --device {spec:?}; available adapters:{}\n\
+         use auto, cpu, gpu, vulkan[:N], metal[:N], gl[:N], #N or a name substring",
+        adapter_catalogue(adapters)
+    )
+}
+
+/// Resolve an [`AdapterRequest`] against the ranked adapter list.
+fn pick_adapter<'a>(
+    adapters: &'a [wgpu::Adapter],
+    request: &AdapterRequest,
+    spec: &str,
+) -> Result<&'a wgpu::Adapter> {
+    if let Some(index) = request.global_index {
+        return adapters
+            .get(index)
+            .ok_or_else(|| no_such_adapter(spec, adapters));
+    }
+    if let Some(name) = &request.name {
+        let needle = name.to_lowercase();
+        return adapters
+            .iter()
+            .find(|adapter| adapter.get_info().name.to_lowercase().contains(&needle))
+            .ok_or_else(|| no_such_adapter(spec, adapters));
+    }
+    let of_api: Vec<&wgpu::Adapter> = adapters
+        .iter()
+        .filter(|adapter| {
+            request
+                .api
+                .is_none_or(|api| adapter.get_info().backend == api)
+        })
+        .collect();
+    of_api
+        .get(request.api_index)
+        .copied()
+        .ok_or_else(|| no_such_adapter(spec, adapters))
+}
+
+/// Per-user cache directory for `.pipeline_cache` files.
+///
+/// `M5_PIPELINE_CACHE_DIR` overrides it; otherwise the platform's cache root
+/// (`LOCALAPPDATA`, `$XDG_CACHE_HOME`, `~/.cache`, `~/Library/Caches`) plus
+/// `m5-tts` is used. `None` when no root is discoverable.
+fn pipeline_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("M5_PIPELINE_CACHE_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library").join("Caches"))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+    };
+    base.map(|dir| dir.join("m5-tts"))
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+/// Open (or create) the driver pipeline cache for this adapter.
+///
+/// The file name carries backend + vendor + device + driver + a fingerprint of
+/// every shader source, so data from a different driver or an older shader set
+/// is never even read - `fallback: true` covers the remaining case of a file the
+/// driver itself rejects. `M5_NO_PIPELINE_CACHE=1` disables it.
+fn open_pipeline_cache(
+    device: &Device,
+    caps: &DeviceCaps,
+) -> (Option<wgpu::PipelineCache>, Option<PathBuf>) {
+    if !caps.has_pipeline_cache {
+        return (None, None);
+    }
+    if let Some(value) = std::env::var_os("M5_NO_PIPELINE_CACHE") {
+        if !value.is_empty() && value != "0" {
+            return (None, None);
+        }
+    }
+    let Some(dir) = pipeline_cache_dir() else {
+        return (None, None);
+    };
+    let driver_key = fnv1a(format!("{}|{}", caps.driver, caps.driver_info).as_bytes());
+    let name = format!(
+        "m5-tts-{}-{}-{}-{driver_key:016x}-{:016x}.cache",
+        caps.backend,
+        caps.vendor,
+        caps.device,
+        crate::shaders::source_fingerprint(),
+    );
+    let path = dir.join(name);
+    // Unreadable / truncated / foreign data is simply not used.
+    let data = std::fs::read(&path).ok();
+    let cache = unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label: Some("m5-tts"),
+            data: data.as_deref(),
+            fallback: true,
+        })
+    };
+    (Some(cache), Some(path))
+}
+
+/// Every adapter on this machine, in the order `#N` index them.
+pub fn list_adapters() -> Result<Vec<DeviceCaps>> {
+    let adapters = ranked_adapters(enumerate_adapters()?);
+    Ok(adapters
+        .iter()
+        .map(|adapter| caps_of(&adapter.get_info(), adapter.features(), &adapter.limits()))
+        .collect())
+}
+
+fn caps_of(
+    info: &wgpu::AdapterInfo,
+    features: wgpu::Features,
+    limits: &wgpu::Limits,
+) -> DeviceCaps {
+    let has_subgroup = features.contains(wgpu::Features::SUBGROUP);
+    DeviceCaps {
+        name: info.name.clone(),
+        backend: backend_name(info.backend),
+        device_type: device_type_label(info.device_type).to_string(),
+        vendor: info.vendor,
+        device: info.device,
+        driver: info.driver.clone(),
+        driver_info: info.driver_info.clone(),
+        subgroup_min: info.subgroup_min_size,
+        subgroup_max: info.subgroup_max_size,
+        subgroup_tier: SubgroupTier::of(
+            info.subgroup_min_size,
+            info.subgroup_max_size,
+            has_subgroup,
+        ),
+        has_subgroup,
+        has_f16: features.contains(wgpu::Features::SHADER_F16),
+        has_pipeline_cache: features.contains(wgpu::Features::PIPELINE_CACHE),
+        max_compute_workgroup_storage_size: limits.max_compute_workgroup_storage_size,
+        effective_max_binding: limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size),
+        max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
+    }
+}
 
 /// One recorded dispatch plus everything the command buffer still points at.
 ///
@@ -45,8 +438,14 @@ pub struct Kernel {
 impl Kernel {
     /// Dispatch with a cached bind group under `key`. The caller must keep the
     /// same buffer set for a key; only the uniform bytes change per dispatch.
-    pub fn run(&self, gpu: &Gpu, key: u64, uni: &[u32], bufs: &[&Buffer],
-               workgroups: (u32, u32, u32)) {
+    pub fn run(
+        &self,
+        gpu: &Gpu,
+        key: u64,
+        uni: &[u32],
+        bufs: &[&Buffer],
+        workgroups: (u32, u32, u32),
+    ) {
         self.run_impl(gpu, key, uni, bufs, workgroups, false);
     }
 
@@ -55,13 +454,26 @@ impl Kernel {
     /// existing storage-params shaders run through cached bind groups with
     /// zero shader edits; the bytes land in a per-params ring buffer whose
     /// write_buffer is queued with the batch that reads it.
-    pub fn run_params(&self, gpu: &Gpu, key: u64, uni: &[u32], bufs: &[&Buffer],
-                      workgroups: (u32, u32, u32)) {
+    pub fn run_params(
+        &self,
+        gpu: &Gpu,
+        key: u64,
+        uni: &[u32],
+        bufs: &[&Buffer],
+        workgroups: (u32, u32, u32),
+    ) {
         self.run_impl(gpu, key, uni, bufs, workgroups, true);
     }
 
-    fn run_impl(&self, gpu: &Gpu, key: u64, uni: &[u32], bufs: &[&Buffer],
-                workgroups: (u32, u32, u32), _params_dyn: bool) {
+    fn run_impl(
+        &self,
+        gpu: &Gpu,
+        key: u64,
+        uni: &[u32],
+        bufs: &[&Buffer],
+        workgroups: (u32, u32, u32),
+        _params_dyn: bool,
+    ) {
         let hit = self.cache.borrow().get(&key).cloned();
         let (bind, params_buffer) = if let Some(pair) = hit {
             pair
@@ -78,13 +490,16 @@ impl Kernel {
                 binding: bufs.len() as u32,
                 resource: params_buffer.as_entire_binding(),
             });
-            gpu.bind_groups_created.set(gpu.bind_groups_created.get() + 1);
+            gpu.bind_groups_created
+                .set(gpu.bind_groups_created.get() + 1);
             let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("kernel.{}", self.name)),
                 layout: &self.bgl,
                 entries: &entries,
             });
-            self.cache.borrow_mut().insert(key, (bind.clone(), params_buffer.clone()));
+            self.cache
+                .borrow_mut()
+                .insert(key, (bind.clone(), params_buffer.clone()));
             (bind, params_buffer)
         };
         // The params bytes land with the batch that reads them (write_buffer is
@@ -108,7 +523,6 @@ impl Kernel {
     }
 }
 
-
 /// One recorded dispatch, replayed into a single compute pass at flush time./// One recorded dispatch, replayed into a single compute pass at flush time.
 ///
 /// Recording a pass (or an encoder) per dispatch makes every kernel pay the full
@@ -127,26 +541,67 @@ struct Pending {
 /// Submits kept in flight before a blocking wait (ming-3.0-tts: 4 overlaps
 /// CPU recording with GPU execution; deeper queues flake on the P104).
 const MAX_IN_FLIGHT: u32 = 4;
+/// Dispatches allowed in one submit once the process is warm; `M5_MAX_PENDING`
+/// overrides it.
+///
+/// 64 is a *measurable* knee on this class of card, not a leftover: 512 MB of
+/// scratch can only be recycled once the batch that references it is submitted,
+/// so a longer batch holds every intermediate alive and turns scratch reuse into
+/// fresh 36-72 MB Vulkan allocations. Measured on the P104-100 (4 GB), case 01
+/// (143 frames, 7.9 s of audio): cap 64 -> 4.40 s, 80 -> 6.93 s, 128 -> 5.23 s,
+/// 512 -> 6.90 s. The submit count is noise either way (a decode frame is ~750
+/// dispatches, so ~12 submits); what the old code got wrong was the 8/16/32/64/128
+/// ramp in front of this cap, which only ever lowered it.
+const MAX_PENDING_DEFAULT: usize = 64;
 /// Uniform slots are 256 B: the guaranteed minUniformBufferOffsetAlignment.
 pub const UNIFORM_SLOT: usize = 256;
 const ARENA_SLOTS: usize = 4096;
-/// Dispatches allowed in the very first submit of the process (P104 faults
-/// the device above ~50 in a cold first command buffer).
+/// Dispatches allowed in the very first submit of the process (P104 faults the
+/// device above ~50 in a cold first command buffer); it is drained immediately.
 const FIRST_SUBMIT_MAX: usize = 8;
+/// Weight uploads are staged in chunks of this size before one
+/// `copy_buffer_to_buffer` submit (bounds the extra host memory).
+const BULK_STAGING_BYTES: usize = 64 << 20;
+/// Buffers waiting for a flush to finish the batch they were dropped in, before
+/// the batch is submitted early. Measured: without this, pooling the codec's
+/// 26-72 MB activations *cost* VRAM on a 4 GB card instead of saving it.
+const DEFERRED_POOL_BYTES: usize = 96 << 20;
+
+/// Weight bytes queued for one batched upload: one staging write, N device
+/// copies, one submit - instead of one `queue.write_buffer` per tensor (which
+/// cost ~1.1 s of client time for the codec's 594 MB at load).
+struct BulkUpload {
+    blob: Vec<u8>,
+    /// `(destination buffer, offset into `blob`, byte length)`.
+    copies: Vec<(Buffer, u64, u64)>,
+}
+
+impl BulkUpload {
+    fn new() -> Self {
+        Self {
+            blob: Vec::new(),
+            copies: Vec::new(),
+        }
+    }
+}
 
 pub struct Gpu {
     pub device: Device,
     pub queue: Queue,
     pub adapter_name: String,
     pub backend: &'static str,
+    /// Everything the kernels may need to know about this adapter.
+    caps: DeviceCaps,
+    /// `M5_MAX_PENDING` (default `MAX_PENDING_DEFAULT`): dispatches allowed in
+    /// one submit before it is cut short.
     max_pending: usize,
     pending: RefCell<Vec<Pending>>,
     pipelines: RefCell<HashMap<String, (wgpu::ComputePipeline, wgpu::BindGroupLayout)>>,
-    /// Pipelines not yet exercised by a completed submit: the driver compiles
-    /// them lazily at first use, and a batch full of new pipelines + a resident
-    /// encoder faults the P104 (ming-3.0-tts gpu.rs cold-buffer notes). Such
-    /// dispatches flush and drain immediately.
-    unprimed: RefCell<HashMap<String, ()>>,
+    /// Driver pipeline cache (`.pipeline_cache` on disk when the adapter has
+    /// `Features::PIPELINE_CACHE`), so a second start does not recompile every
+    /// SPIR-V module from scratch.
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    pipeline_cache_path: Option<PathBuf>,
     pub stats: RefCell<Stats>,
     /// Bind groups created (diagnostic: one per dispatch on the generic op path).
     pub bind_groups_created: std::cell::Cell<u64>,
@@ -176,6 +631,11 @@ pub struct Gpu {
     /// referenced by recorded dispatches, so they only join the pool after the
     /// next flush (write_buffer semantics make post-submit rewrites safe).
     deferred_pool: RefCell<Vec<(usize, Buffer)>>,
+    /// Bytes sitting in `deferred_pool`. When this grows past
+    /// `DEFERRED_POOL_BYTES` the batch is flushed, so a long run of 26-72 MB
+    /// codec activations cannot pin hundreds of megabytes of VRAM just because
+    /// the batch cap has not been reached yet.
+    deferred_bytes: Cell<usize>,
     /// Uniform arena: one buffer, 256 B slots selected per dispatch via a
     /// dynamic bind-group offset. Params cost one host memcpy per dispatch
     /// instead of a buffer allocation (ming-3.0-tts gpu.rs:267/398).
@@ -192,6 +652,15 @@ pub struct Gpu {
     /// Batches whose submits may still be in flight: their bind groups (and the
     /// buffers those bind) must stay alive until a blocking wait.
     retired: RefCell<Vec<Vec<Pending>>>,
+    /// A singleton 1-float zero buffer for kernels whose bias slot is unused
+    /// (`gpu_ops::linear` without a bias). It used to allocate a fresh Vulkan
+    /// buffer per call - ~90 lost allocations per depth frame.
+    dummy_bias: RefCell<Option<Buffer>>,
+    /// MAP_READ staging buffer reused by `download` / `download_u32`.
+    read_staging: RefCell<Option<Buffer>>,
+    /// Weight uploads queued for one batched `copy_buffer_to_buffer` submit
+    /// (`begin_bulk_upload` .. `end_bulk_upload`).
+    bulk: RefCell<Option<BulkUpload>>,
 }
 
 /// A parameter block from the pool: bound whole, offset always 0.
@@ -244,22 +713,27 @@ impl Gpu {
         &self.device
     }
 
-
     /// Block until everything queued so far has executed. `flush` alone only
     /// submits — profiling laps need the wait too, or elapsed measures command
     /// recording, not execution.
     pub fn sync(&self) {
         self.flush();
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("device poll");
         self.release_retired();
     }
 
     fn drain_deferred(&self) {
         let mut deferred = self.deferred_pool.borrow_mut();
-        if deferred.is_empty() { return; }
+        if deferred.is_empty() {
+            self.deferred_bytes.set(0);
+            return;
+        }
         for (len, buf) in deferred.drain(..) {
             self.recycle(len, buf);
         }
+        self.deferred_bytes.set(0);
     }
 }
 
@@ -274,34 +748,35 @@ fn backend_name(backend: wgpu::Backend) -> &'static str {
 }
 
 impl Gpu {
-    pub fn new(prefer: Option<&str>) -> Result<Self> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL | wgpu::Backends::METAL;
-        let backends = desc.backends;
-        let instance = wgpu::Instance::new(desc);
-        let mut adapters = pollster::block_on(instance.enumerate_adapters(backends));
-        if adapters.is_empty() {
-            bail!("no wgpu adapter (Vulkan/GL/Metal) found");
-        }
-        if let Some(want) = prefer {
-            let want = want.to_lowercase();
-            adapters.sort_by_key(|a| !a.get_info().name.to_lowercase().contains(&want));
-        } else {
-            // The LM is latency bound, the codec is ~300 GFLOP, so prefer the
-            // fastest device rather than the first one enumerated.
-            adapters.sort_by_key(|a| match a.get_info().device_type {
-                wgpu::DeviceType::DiscreteGpu => 0,
-                wgpu::DeviceType::IntegratedGpu => 1,
-                _ => 2,
-            });
-        }
-        let adapter = &adapters[0];
+    /// Open the adapter `spec` names (`None` = the best one available).
+    pub fn new(spec: Option<&str>) -> Result<Self> {
+        let request = match spec {
+            None => AdapterRequest::default(),
+            Some(text) => parse_adapter_spec(text)?,
+        };
+        let adapters = ranked_adapters(enumerate_adapters()?);
+        let adapter = pick_adapter(&adapters, &request, spec.unwrap_or("auto"))?;
         let info = adapter.get_info();
+        // Ask for what the adapter actually offers. `Features::empty()` used to
+        // be requested here, which silently disabled the disk pipeline cache and
+        // hid `SUBGROUP` / `SHADER_F16` from the capability report.
+        let supported = adapter.features();
+        let mut required = wgpu::Features::empty();
+        for feature in [
+            wgpu::Features::PIPELINE_CACHE,
+            wgpu::Features::SUBGROUP,
+            wgpu::Features::SHADER_F16,
+        ] {
+            if supported.contains(feature) {
+                required |= feature;
+            }
+        }
+        let caps = caps_of(&info, required, &adapter.limits());
         let (device, queue) = pollster::block_on(async {
             adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("m5-tts"),
-                    required_features: wgpu::Features::empty(),
+                    required_features: required,
                     // Take what the adapter offers: the codec wants large storage
                     // bindings and bigger workgroups than wgpu's baseline.
                     required_limits: adapter.limits(),
@@ -311,34 +786,43 @@ impl Gpu {
         })
         .context("request wgpu device")?;
         // Windows resets the device (TDR) if a single submit runs longer than
-        // ~2 s, and one SEANet block is already hundreds of dispatches on a slow
-        // kernel. 8 keeps the worst-case submit well inside the watchdog;
-        // 64 dispatches per submit: large enough that submit overhead amortises,
-        // small enough that a pass ends before pooled activations are
-        // read-then-written inside it (wgpu forbids RO->RW on one buffer within a
-        // pass) and before VRAM fills with deferred recycling. 256 (ming-3.0-tts on
-        // the same card) loses the device to TDR during lazy pipeline compilation
-        // once a submit holds >=1024 records.
-        const MAX_PENDING: usize = 64;
+        // ~2 s, and one SEANet block is already hundreds of dispatches. This cap
+        // used to be 64 dispatches with a "ramp" of 8/16/32/64/128 submits in
+        // front of it, so ordinary inference paid a queue.drain every 64
+        // dispatches (~18 submits a decode frame). 512 dispatches is still far
+        // inside the watchdog for every kernel here, and `M5_MAX_PENDING` exists
+        // so a slow/odd driver can be dialled back without a rebuild.
+        let max_pending = std::env::var("M5_MAX_PENDING")
+            .ok()
+            .and_then(|text| text.trim().parse::<usize>().ok())
+            .filter(|value| *value >= FIRST_SUBMIT_MAX)
+            .unwrap_or(MAX_PENDING_DEFAULT);
+        let device = device;
         let arena = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniform-arena"),
             size: (ARENA_SLOTS * UNIFORM_SLOT) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (pipeline_cache, pipeline_cache_path) = open_pipeline_cache(&device, &caps);
         Ok(Self {
             device,
             queue,
             adapter_name: info.name.clone(),
             backend: backend_name(info.backend),
-            max_pending: MAX_PENDING,
+            caps,
+            max_pending,
             pending: RefCell::new(Vec::new()),
             pipelines: RefCell::new(HashMap::new()),
-            unprimed: RefCell::new(HashMap::new()),
+            pipeline_cache,
+            pipeline_cache_path,
             stats: RefCell::new(Stats::default()),
             bind_groups_created: std::cell::Cell::new(0),
             upload_labels: RefCell::new(HashMap::new()),
-            params_pool: RefCell::new(ParamsPool { buffers: Vec::new(), next: 0 }),
+            params_pool: RefCell::new(ParamsPool {
+                buffers: Vec::new(),
+                next: 0,
+            }),
             in_flight: Cell::new(0),
             primed: Cell::new(false),
             pool: RefCell::new(HashMap::new()),
@@ -346,17 +830,143 @@ impl Gpu {
             pool_counter: Cell::new(0),
             submit_count: Cell::new(0),
             deferred_pool: RefCell::new(Vec::new()),
+            deferred_bytes: Cell::new(0),
             arena,
             arena_host: RefCell::new(Vec::new()),
             arena_used: Cell::new(0),
             upload_host_nanos: Cell::new(0),
             no_record: Cell::new(false),
             retired: RefCell::new(Vec::new()),
+            dummy_bias: RefCell::new(None),
+            read_staging: RefCell::new(None),
+            bulk: RefCell::new(None),
         })
+    }
+
+    /// Adapter capabilities (subgroup width class, f16, binding limits, ...).
+    pub fn caps(&self) -> &DeviceCaps {
+        &self.caps
     }
 
     pub fn describe(&self) -> String {
         format!("{} ({})", self.adapter_name, self.backend)
+    }
+
+    /// Persist the driver pipeline cache (atomically: temp file + rename).
+    ///
+    /// Safe to call at any time; a no-op when the adapter has no
+    /// `Features::PIPELINE_CACHE`, when it is disabled, or when the driver has
+    /// nothing to report.
+    pub fn save_pipeline_cache(&self) {
+        let (Some(cache), Some(path)) = (&self.pipeline_cache, &self.pipeline_cache_path) else {
+            return;
+        };
+        let Some(data) = cache.get_data() else { return };
+        if let Some(dir) = path.parent() {
+            if std::fs::create_dir_all(dir).is_err() {
+                return;
+            }
+        }
+        let temp = path.with_extension("tmp");
+        if std::fs::write(&temp, &data).is_ok() {
+            let _ = std::fs::rename(&temp, path);
+        }
+    }
+
+    /// The path the pipeline cache is persisted to, when it is enabled.
+    pub fn pipeline_cache_path(&self) -> Option<&std::path::Path> {
+        self.pipeline_cache_path.as_deref()
+    }
+
+    /// A shared 1-float zero buffer for kernels whose bias slot is unused.
+    pub fn dummy_bias(&self) -> Buffer {
+        if let Some(buffer) = self.dummy_bias.borrow().as_ref() {
+            return buffer.clone();
+        }
+        let buffer = self.empty("dummy-bias", 1);
+        self.write(&buffer, &[0.0]);
+        *self.dummy_bias.borrow_mut() = Some(buffer.clone());
+        buffer
+    }
+
+    /// Start collecting weight uploads into one staging buffer.
+    ///
+    /// Weight load is hundreds of tensors; each `queue.write_buffer` allocates
+    /// from wgpu's staging belt and pays a full pipeline-stage flip on the client
+    /// (~1.0-1.2 s for the codec alone). Inside a bulk window the bytes are
+    /// queued instead, and `end_bulk_upload` moves them with one write and one
+    /// `copy_buffer_to_buffer` submit per 64 MB chunk.
+    pub fn begin_bulk_upload(&self) {
+        *self.bulk.borrow_mut() = Some(BulkUpload::new());
+    }
+
+    /// Close the bulk window, flushing whatever is still queued.
+    pub fn end_bulk_upload(&self) {
+        self.bulk_flush();
+        *self.bulk.borrow_mut() = None;
+    }
+
+    /// Flush the queued bulk uploads (also called from `flush`, so a buffer is
+    /// never read before its bytes land).
+    fn bulk_flush(&self) {
+        let queued = {
+            let mut slot = self.bulk.borrow_mut();
+            match slot.as_mut() {
+                Some(bulk) if !bulk.copies.is_empty() => {
+                    Some(std::mem::replace(bulk, BulkUpload::new()))
+                }
+                _ => None,
+            }
+        };
+        let Some(bulk) = queued else { return };
+        let start = std::time::Instant::now();
+        // COPY_BUFFER_ALIGNMENT is 4 bytes; every tensor here is f32 or u32.
+        let size = (bulk.blob.len().max(4) + 3) & !3;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bulk-staging"),
+            size: size as u64,
+            usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&staging, 0, &bulk.blob);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bulk-upload"),
+            });
+        for (destination, offset, len) in &bulk.copies {
+            encoder.copy_buffer_to_buffer(&staging, *offset, destination, 0, *len);
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.stats.borrow_mut().submits += 1;
+        self.upload_host_nanos
+            .set(self.upload_host_nanos.get() + start.elapsed().as_nanos() as u64);
+    }
+
+    /// Queue `bytes` for `buffer` inside a bulk window, or write them now.
+    fn stage_bytes(&self, buffer: &Buffer, bytes: &[u8]) {
+        let mut flushed = None;
+        {
+            let mut slot = self.bulk.borrow_mut();
+            if let Some(bulk) = slot.as_mut() {
+                let offset = bulk.blob.len() as u64;
+                bulk.blob.extend_from_slice(bytes);
+                bulk.copies
+                    .push((buffer.clone(), offset, bytes.len() as u64));
+                if bulk.blob.len() >= BULK_STAGING_BYTES {
+                    flushed = Some(std::mem::replace(bulk, BulkUpload::new()));
+                }
+            } else {
+                self.queue.write_buffer(buffer, 0, bytes);
+                return;
+            }
+        }
+        if let Some(pending) = flushed {
+            // Put it back and flush through the shared path.
+            *self.bulk.borrow_mut() = Some(pending);
+            self.bulk_flush();
+            *self.bulk.borrow_mut() = Some(BulkUpload::new());
+        }
     }
 
     fn storage_usage() -> BufferUsages {
@@ -401,8 +1011,14 @@ impl Gpu {
     pub fn recycle_on_drop(&self, len: usize, buf: Buffer) {
         if self.pending.borrow().is_empty() {
             self.recycle(len, buf);
-        } else {
-            self.deferred_pool.borrow_mut().push((len, buf));
+            return;
+        }
+        self.deferred_pool.borrow_mut().push((len, buf));
+        let bytes = self.deferred_bytes.get() + len * 4;
+        self.deferred_bytes.set(bytes);
+        if bytes >= DEFERRED_POOL_BYTES {
+            // Submit what is recorded so these can come back into the pool.
+            self.flush();
         }
     }
 
@@ -425,7 +1041,11 @@ impl Gpu {
         let buffer = self.storage((data.len() * 4) as u64, label);
         self.write_chunked(&buffer, data);
         self.stats.borrow_mut().bytes_uploaded += (data.len() * 4) as u64;
-        *self.upload_labels.borrow_mut().entry(label.to_string()).or_insert(0) += (data.len() * 4) as u64;
+        *self
+            .upload_labels
+            .borrow_mut()
+            .entry(label.to_string())
+            .or_insert(0) += (data.len() * 4) as u64;
         buffer
     }
 
@@ -451,13 +1071,13 @@ impl Gpu {
 
     /// Params block (u32 words) for a kernel.
     pub fn upload_u32(&self, label: &str, data: &[u32]) -> Buffer {
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::cast_slice(data),
-            usage: Self::storage_usage(),
-        })
+        self.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: Self::storage_usage(),
+            })
     }
-
 
     /// Reserve a uniform slot, copying the bytes into the arena's host staging
     /// area. Returns the byte offset for the dynamic bind-group offset. The
@@ -489,12 +1109,13 @@ impl Gpu {
         let mut pool = self.params_pool.borrow_mut();
         if pool.buffers.is_empty() {
             for i in 0..POOL {
-                pool.buffers.push(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(&format!("params.{i}")),
-                    size: 64,
-                    usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
+                pool.buffers
+                    .push(self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(&format!("params.{i}")),
+                        size: 64,
+                        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
             }
         }
         if pool.next >= POOL {
@@ -503,16 +1124,26 @@ impl Gpu {
         }
         let buffer = pool.buffers[pool.next].clone();
         pool.next += 1;
-        self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(data));
+        self.queue
+            .write_buffer(&buffer, 0, bytemuck::cast_slice(data));
         self.stats.borrow_mut().bytes_uploaded += size;
-        Params { buffer, offset: 0, size }
+        Params {
+            buffer,
+            offset: 0,
+            size,
+        }
     }
 
-
     /// dispatch() with the params block bound as a ring slice.
-    pub fn dispatch_params(&self, key: &str, shader: &str, entry: &str,
-                           bindings: &[(u32, &Buffer)], params: &Params,
-                           workgroups: (u32, u32, u32)) {
+    pub fn dispatch_params(
+        &self,
+        key: &str,
+        shader: &str,
+        entry: &str,
+        bindings: &[(u32, &Buffer)],
+        params: &Params,
+        workgroups: (u32, u32, u32),
+    ) {
         let (pipeline, layout) = self.pipeline_with_layout(key, shader, entry);
         let mut entries: Vec<BindGroupEntry<'_>> = bindings
             .iter()
@@ -529,7 +1160,8 @@ impl Gpu {
                 size: Some(params.size.try_into().expect("non-zero params")),
             }),
         });
-        self.bind_groups_created.set(self.bind_groups_created.get() + 1);
+        self.bind_groups_created
+            .set(self.bind_groups_created.get() + 1);
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(key),
             layout: &layout,
@@ -540,7 +1172,8 @@ impl Gpu {
 
     /// Upload u32 params into an existing buffer.
     pub fn write_u32(&self, buffer: &Buffer, data: &[u32]) {
-        self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(data));
+        self.queue
+            .write_buffer(buffer, 0, bytemuck::cast_slice(data));
         self.stats.borrow_mut().bytes_uploaded += (data.len() * 4) as u64;
     }
 
@@ -560,15 +1193,24 @@ impl Gpu {
     fn write_chunked(&self, buffer: &Buffer, data: &[f32]) {
         const CHUNK: usize = 4 << 20; // floats: 16 MB
         let start = std::time::Instant::now();
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let end = (offset + CHUNK).min(data.len());
-            self.queue.write_buffer(buffer, (offset * 4) as u64,
-                                    bytemuck::cast_slice(&data[offset..end]));
-            offset = end;
+        if self.bulk.borrow().is_some() {
+            // Weight load: queue the bytes for one batched submit instead of
+            // paying a staging-belt allocation per tensor.
+            self.stage_bytes(buffer, bytemuck::cast_slice::<f32, u8>(data));
+        } else {
+            let mut offset = 0usize;
+            while offset < data.len() {
+                let end = (offset + CHUNK).min(data.len());
+                self.queue.write_buffer(
+                    buffer,
+                    (offset * 4) as u64,
+                    bytemuck::cast_slice(&data[offset..end]),
+                );
+                offset = end;
+            }
         }
-        self.upload_host_nanos.set(self.upload_host_nanos.get()
-            + start.elapsed().as_nanos() as u64);
+        self.upload_host_nanos
+            .set(self.upload_host_nanos.get() + start.elapsed().as_nanos() as u64);
     }
 
     pub fn pipeline(&self, key: &str, shader: &str, entry: &str) -> wgpu::ComputePipeline {
@@ -577,17 +1219,24 @@ impl Gpu {
 
     /// Pipeline + its bind group layout, both cached: `get_bind_group_layout`
     /// costs ~15 us per call and sat inside every dispatch (gpu_probe a/b/e).
-    pub fn pipeline_with_layout(&self, key: &str, shader: &str, entry: &str)
-                                -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    pub fn pipeline_with_layout(
+        &self,
+        key: &str,
+        shader: &str,
+        entry: &str,
+    ) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
         if let Some(pair) = self.pipelines.borrow().get(key) {
             return pair.clone();
         }
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(key),
-            source: wgpu::ShaderSource::Wgsl(shader.into()),
-        });
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(key),
+                source: wgpu::ShaderSource::Wgsl(shader.into()),
+            });
         // `layout: None` derives the bind group layout from the shader, so the
         // kernels do not have to keep a second copy of their binding contract.
+        let cache = self.pipeline_cache.clone();
         let pipeline = self
             .device
             .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -596,13 +1245,12 @@ impl Gpu {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: cache.as_ref(),
             });
         let layout = pipeline.get_bind_group_layout(0);
         self.pipelines
             .borrow_mut()
             .insert(key.to_string(), (pipeline.clone(), layout.clone()));
-        self.unprimed.borrow_mut().insert(key.to_string(), ());
         (pipeline, layout)
     }
 
@@ -610,9 +1258,15 @@ impl Gpu {
     /// first dispatch triggers the driver's lazy compilation, which must not
     /// pile up with other new pipelines in one batch on the P104.
     /// dispatch_params with a pre-built pipeline + layout: probe variant.
-    pub fn reuse_with_slice(&self, _key: &str, pipeline: &wgpu::ComputePipeline,
-                            layout: &wgpu::BindGroupLayout, bindings: &[(u32, &Buffer)],
-                            params: &Params, workgroups: (u32, u32, u32)) {
+    pub fn reuse_with_slice(
+        &self,
+        _key: &str,
+        pipeline: &wgpu::ComputePipeline,
+        layout: &wgpu::BindGroupLayout,
+        bindings: &[(u32, &Buffer)],
+        params: &Params,
+        workgroups: (u32, u32, u32),
+    ) {
         let mut entries: Vec<BindGroupEntry<'_>> = bindings
             .iter()
             .map(|(binding, buffer)| BindGroupEntry {
@@ -628,7 +1282,8 @@ impl Gpu {
                 size: Some(params.size.try_into().expect("non-zero params")),
             }),
         });
-        self.bind_groups_created.set(self.bind_groups_created.get() + 1);
+        self.bind_groups_created
+            .set(self.bind_groups_created.get() + 1);
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("probe-slice"),
             layout,
@@ -642,28 +1297,48 @@ impl Gpu {
     /// ~16 with the encoder resident - ming-3.0-tts gpu.rs). The submit size
     /// ramps 8 -> 16 -> 32 -> 64 -> 128 -> max_pending over the first six
     /// submits, each drained, before steady state.
+    /// Flush policy.
+    ///
+    /// The P104's cold-start window faults the device when the *first* submit
+    /// carries more than ~50 dispatches, so that one is capped at
+    /// `FIRST_SUBMIT_MAX` and drained. After it the cap is `MAX_PENDING_DEFAULT`
+    /// (`M5_MAX_PENDING` overrides). The 8/16/32/64/128 "ramp" that used to sit
+    /// in front of it only ever lowered the steady-state cap, and the `unprimed`
+    /// map next to it was written and never read.
     fn maybe_flush(&self) {
         let n = self.pending.borrow().len();
-        let s = self.submit_count.get();
-        let ramp = [FIRST_SUBMIT_MAX, 16, 32, 64, 128];
-        let cap = if s < ramp.len() { ramp[s] } else { self.max_pending };
+        let cap = if self.primed.get() {
+            self.max_pending
+        } else {
+            FIRST_SUBMIT_MAX
+        };
+        if n < cap {
+            return;
+        }
         if !self.primed.get() {
-            if n >= cap {
-                self.primed.set(true);
-                self.flush();
-                self.device.poll(wgpu::PollType::wait_indefinitely()).expect("prime poll");
-                self.in_flight.set(0);
-            }
-        } else if n >= cap {
+            self.primed.set(true);
+            self.flush();
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("prime poll");
+            self.in_flight.set(0);
+        } else {
             self.flush();
         }
     }
 
     /// Record a dispatch from a pre-built pipeline + bind group: the probe path
     /// that separates object-creation cost from plain recording.
-    pub fn reuse(&self, _key: &str, pipeline: &wgpu::ComputePipeline,
-                 group: &wgpu::BindGroup, workgroups: (u32, u32, u32)) {
-        if self.no_record.get() { return; }
+    pub fn reuse(
+        &self,
+        _key: &str,
+        pipeline: &wgpu::ComputePipeline,
+        group: &wgpu::BindGroup,
+        workgroups: (u32, u32, u32),
+    ) {
+        if self.no_record.get() {
+            return;
+        }
         self.pending.borrow_mut().push(Pending {
             pipeline: pipeline.clone(),
             group: group.clone(),
@@ -677,25 +1352,40 @@ impl Gpu {
     /// Explicit bind group layout for the arena pattern: uniform (dynamic
     /// offset) at binding 0, `storage_ro` read-only buffers, one read-write
     /// buffer last. The shader must declare `var<uniform> p` at binding 0.
-    pub fn arena_layout(&self, key: &str, shader: &str, kinds: &str)
-                        -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    pub fn arena_layout(
+        &self,
+        key: &str,
+        shader: &str,
+        kinds: &str,
+    ) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
         self.arena_layout_impl(key, shader, kinds, true)
     }
 
     /// Same, without the leading uniform binding: `kinds` starts at binding 0
     /// (the existing storage-params shaders keep their original binding order,
     /// with the params binding marked `dyn` for the ring's dynamic offset).
-    pub fn arena_layout_plain(&self, key: &str, shader: &str, kinds: &str)
-                              -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    pub fn arena_layout_plain(
+        &self,
+        key: &str,
+        shader: &str,
+        kinds: &str,
+    ) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
         self.arena_layout_impl(key, shader, kinds, false)
     }
 
-    fn arena_layout_impl(&self, key: &str, shader: &str, kinds: &str, leading_uniform: bool)
-                         -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(key),
-            source: wgpu::ShaderSource::Wgsl(shader.into()),
-        });
+    fn arena_layout_impl(
+        &self,
+        key: &str,
+        shader: &str,
+        kinds: &str,
+        leading_uniform: bool,
+    ) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(key),
+                source: wgpu::ShaderSource::Wgsl(shader.into()),
+            });
         let mut entries = Vec::new();
         if leading_uniform {
             entries.push(wgpu::BindGroupLayoutEntry {
@@ -718,30 +1408,39 @@ impl Gpu {
                 ty: wgpu::BindingType::Buffer {
                     // the dyn params binding stays read-only: the ring's bytes
                     // are written via queue.write_buffer before the submit
-                    ty: wgpu::BufferBindingType::Storage { read_only: k != "rw" },
+                    ty: wgpu::BufferBindingType::Storage {
+                        read_only: k != "rw",
+                    },
                     has_dynamic_offset: k == "dyn",
                     min_binding_size: None,
                 },
                 count: None,
             });
         }
-        let bgl = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(key),
-            entries: &entries,
-        });
-        let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(key),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(key),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let bgl = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(key),
+                entries: &entries,
+            });
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(key),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+        let cache = self.pipeline_cache.clone();
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(key),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: cache.as_ref(),
+            });
         (bgl, pipeline)
     }
 
@@ -779,9 +1478,15 @@ impl Gpu {
     }
 
     /// Record a dispatch (no dynamic offsets) into the current batch.
-    pub fn record(&self, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup,
-                  workgroups: (u32, u32, u32)) {
-        if self.no_record.get() { return; }
+    pub fn record(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        group: &wgpu::BindGroup,
+        workgroups: (u32, u32, u32),
+    ) {
+        if self.no_record.get() {
+            return;
+        }
         self.pending.borrow_mut().push(Pending {
             pipeline: pipeline.clone(),
             group: group.clone(),
@@ -793,8 +1498,13 @@ impl Gpu {
     }
 
     /// Record a dispatch whose bind group has one dynamic offset.
-    pub fn record_dyn_off(&self, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup,
-                          offset: u32, workgroups: (u32, u32, u32)) {
+    pub fn record_dyn_off(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        group: &wgpu::BindGroup,
+        offset: u32,
+        workgroups: (u32, u32, u32),
+    ) {
         self.pending.borrow_mut().push(Pending {
             pipeline: pipeline.clone(),
             group: group.clone(),
@@ -806,8 +1516,14 @@ impl Gpu {
     }
 
     /// Record a dispatch with a dynamic uniform offset into the current batch.
-    pub fn record_dyn(&self, _label: &str, pipeline: &wgpu::ComputePipeline,
-                      group: &wgpu::BindGroup, offset: u32, workgroups: (u32, u32, u32)) {
+    pub fn record_dyn(
+        &self,
+        _label: &str,
+        pipeline: &wgpu::ComputePipeline,
+        group: &wgpu::BindGroup,
+        offset: u32,
+        workgroups: (u32, u32, u32),
+    ) {
         self.pending.borrow_mut().push(Pending {
             pipeline: pipeline.clone(),
             group: group.clone(),
@@ -819,8 +1535,14 @@ impl Gpu {
     }
 
     /// Record one dispatch into the current batch.
-    pub fn dispatch(&self, key: &str, shader: &str, entry: &str, bindings: &[(u32, &Buffer)],
-                    workgroups: (u32, u32, u32)) {
+    pub fn dispatch(
+        &self,
+        key: &str,
+        shader: &str,
+        entry: &str,
+        bindings: &[(u32, &Buffer)],
+        workgroups: (u32, u32, u32),
+    ) {
         let pipeline = self.pipeline(key, shader, entry);
         let layout = pipeline.get_bind_group_layout(0);
         let entries: Vec<BindGroupEntry<'_>> = bindings
@@ -830,18 +1552,25 @@ impl Gpu {
                 resource: buffer.as_entire_binding(),
             })
             .collect();
-        self.bind_groups_created.set(self.bind_groups_created.get() + 1);
+        self.bind_groups_created
+            .set(self.bind_groups_created.get() + 1);
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(key),
             layout: &layout,
             entries: &entries,
         });
         self.stats.borrow_mut().dispatches += 1;
-        if self.no_record.get() { return; }
-        self.pending.borrow_mut().push(Pending { pipeline, group, dyn_offset: None, workgroups });
+        if self.no_record.get() {
+            return;
+        }
+        self.pending.borrow_mut().push(Pending {
+            pipeline,
+            group,
+            dyn_offset: None,
+            workgroups,
+        });
         self.maybe_flush();
     }
-
 
     /// Record the pending batch into one pass. `None` when nothing is pending.
     fn encode_batch(&self) -> Option<wgpu::CommandBuffer> {
@@ -864,8 +1593,11 @@ impl Gpu {
                     Some(off) => pass.set_bind_group(0, &pending.group, &[off]),
                     None => pass.set_bind_group(0, &pending.group, &[]),
                 }
-                pass.dispatch_workgroups(pending.workgroups.0, pending.workgroups.1,
-                                         pending.workgroups.2);
+                pass.dispatch_workgroups(
+                    pending.workgroups.0,
+                    pending.workgroups.1,
+                    pending.workgroups.2,
+                );
             }
         }
         self.stats.borrow_mut().submits += 1;
@@ -880,6 +1612,8 @@ impl Gpu {
 
     /// Submit everything recorded so far.
     pub fn flush(&self) {
+        // Queued weight bytes must land before anything reads them.
+        self.bulk_flush();
         let used = self.arena_used.get();
         if used > 0 {
             let host = self.arena_host.borrow();
@@ -893,7 +1627,9 @@ impl Gpu {
             self.in_flight.set(n);
             if n >= MAX_IN_FLIGHT {
                 // block: the pipeline is deep enough
-                self.device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+                self.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .expect("device poll");
                 self.in_flight.set(0);
                 self.release_retired();
             } else {
@@ -905,62 +1641,112 @@ impl Gpu {
     }
 
     /// Read `len` u32 back from `buffer`.
-    pub fn download_u32(&self, buffer: &Buffer, len: usize) -> Vec<u32> {
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback_u32"),
-            size: (len.max(1) * 4) as u64,
+    /// The shared MAP_READ staging buffer, grown on demand.
+    ///
+    /// `download` used to create a fresh MAP_READ buffer (and wait for it to be
+    /// mapped, then unmap it) for every readback - 16 per depth frame. One
+    /// reused buffer is a single copy into memory the driver already mapped.
+    fn read_staging(&self, bytes: u64) -> Buffer {
+        let want = (bytes.max(4) + 3) & !3;
+        let mut slot = self.read_staging.borrow_mut();
+        if let Some(buffer) = slot.as_ref() {
+            if buffer.size() >= want {
+                return buffer.clone();
+            }
+        }
+        // Round up so consecutive readbacks of growing size stop reallocating.
+        let size = want.next_power_of_two().max(4096);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback.staging"),
+            size,
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        *slot = Some(buffer.clone());
+        buffer
+    }
+
+    /// Copy `bytes` from `buffer` into the staging buffer and map it, all in one
+    /// submit (the open batch and the copy share a command encoder).
+    fn read_back(&self, buffer: &Buffer, bytes: u64) -> Buffer {
+        self.bulk_flush();
+        let staging = self.read_staging(bytes);
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback_u32") });
-        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, (len * 4) as u64);
-        let mut commands: Vec<wgpu::CommandBuffer> = Vec::new();
-        if let Some(batch) = self.encode_batch() {
-            commands.push(batch);
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback"),
+            });
+        let batch = std::mem::take(&mut *self.pending.borrow_mut());
+        if !batch.is_empty() {
+            let n = self.submit_count.get();
+            self.submit_count.set(n + 1);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                for pending in &batch {
+                    pass.set_pipeline(&pending.pipeline);
+                    match pending.dyn_offset {
+                        Some(off) => pass.set_bind_group(0, &pending.group, &[off]),
+                        None => pass.set_bind_group(0, &pending.group, &[]),
+                    }
+                    pass.dispatch_workgroups(
+                        pending.workgroups.0,
+                        pending.workgroups.1,
+                        pending.workgroups.2,
+                    );
+                }
+            }
+            self.retired.borrow_mut().push(batch);
         }
-        commands.push(encoder.finish());
-        self.queue.submit(commands);
+        let arena = self.arena_used.get();
+        if arena > 0 {
+            let host = self.arena_host.borrow();
+            self.queue.write_buffer(&self.arena, 0, &host[..arena]);
+            self.arena_used.set(0);
+        }
+        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, bytes);
+        self.queue.submit(std::iter::once(encoder.finish()));
         self.stats.borrow_mut().submits += 1;
-        staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+        self.in_flight.set(self.in_flight.get() + 1);
+        let slice = staging.slice(..bytes);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("device poll");
+        self.in_flight.set(0);
+        // The queue is idle: every retired batch's bind groups may go.
+        self.release_retired();
+        self.drain_deferred();
+        self.stats.borrow_mut().bytes_readback += bytes;
+        staging
+    }
+
+    /// Read `len` u32 back from `buffer`.
+    pub fn download_u32(&self, buffer: &Buffer, len: usize) -> Vec<u32> {
+        let bytes = (len.max(1) * 4) as u64;
+        let staging = self.read_back(buffer, bytes);
         let out = {
-            let view = staging.slice(..).get_mapped_range().expect("map readback range");
+            let view = staging
+                .slice(..bytes)
+                .get_mapped_range()
+                .expect("map readback range");
             bytemuck::cast_slice::<u8, u32>(&view).to_vec()
         };
         staging.unmap();
-        self.stats.borrow_mut().bytes_readback += (len * 4) as u64;
         out
     }
 
     /// Read `len` f32 back from `buffer`.
     pub fn download(&self, buffer: &Buffer, len: usize) -> Vec<f32> {
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: (len.max(1) * 4) as u64,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback") });
-        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, (len * 4) as u64);
-        let mut commands: Vec<wgpu::CommandBuffer> = Vec::new();
-        if let Some(batch) = self.encode_batch() {
-            commands.push(batch);
-        }
-        commands.push(encoder.finish());
-        self.queue.submit(commands);
-        self.stats.borrow_mut().submits += 1;
-        staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+        let bytes = (len.max(1) * 4) as u64;
+        let staging = self.read_back(buffer, bytes);
         let out = {
-            let view = staging.slice(..).get_mapped_range().expect("map readback range");
+            let view = staging
+                .slice(..bytes)
+                .get_mapped_range()
+                .expect("map readback range");
             bytemuck::cast_slice::<u8, f32>(&view).to_vec()
         };
         staging.unmap();
-        self.stats.borrow_mut().bytes_readback += (len * 4) as u64;
         out
     }
 }

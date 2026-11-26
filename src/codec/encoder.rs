@@ -42,7 +42,7 @@ impl Codec {
         let bias = self.vector(bias_name, cout)?;
         let geometry = causal(ks, stride, t_in);
         let t_out = geometry.t_out;
-        let mut out = dev.zeros([cout, t_out])?;
+        let mut out = dev.uninit([cout, t_out])?;
         if let crate::device::Device::Gpu(gpu) = dev {
             // Channels-last register-blocked kernel, the same one the decoder
             // uses: the channels-first fallback is one thread per output with no
@@ -51,9 +51,11 @@ impl Codec {
             // was before the 8x8 blocking and before the workgroup staging array
             // was cut from 36 KB to 8 KB (six times the occupancy).
             let packed = self.packed_conv1d(weight_name, cout, cin, ks)?;
-            let x_cl = gpu.empty("enc.x_cl", t_in * cin);
-            crate::gpu_ops::transpose(gpu, x.gpu_buffer()?, &x_cl, cin, t_in);
-            let y_cl = gpu.empty("enc.y_cl", t_out * cout);
+            // Pooled scratch (see `seanet::causal_conv`): these are the encoder's
+            // largest allocations and they used to bypass the pool entirely.
+            let x_cl = dev.uninit([t_in, cin])?;
+            crate::gpu_ops::transpose(gpu, x.gpu_buffer()?, x_cl.gpu_buffer()?, cin, t_in);
+            let y_cl = dev.uninit([t_out, cout])?;
             // The 8x8-blocked kernel stages 64 output timesteps, i.e.
             // `64*stride + kernel` input samples per channel; its 8 KB window
             // covers the decoder's stride-1 shapes but not the encoder's strided
@@ -61,13 +63,15 @@ impl Codec {
             // kernel, whose staging holds 640.
             let win_len = 64 * stride + ks;
             if win_len <= 128 {
-                crate::gpu_ops::conv1d_reg8(gpu, &x_cl, packed.gpu_buffer()?, bias.gpu_buffer()?,
-                                            &y_cl, cin, cout, ks, 1, stride, ks - stride, t_in, t_out);
+                crate::gpu_ops::conv1d_reg8(gpu, x_cl.gpu_buffer()?, packed.gpu_buffer()?,
+                                            bias.gpu_buffer()?, y_cl.gpu_buffer()?,
+                                            cin, cout, ks, 1, stride, ks - stride, t_in, t_out);
             } else {
-                crate::gpu_ops::conv1d_cl(gpu, &x_cl, packed.gpu_buffer()?, bias.gpu_buffer()?, &y_cl,
+                crate::gpu_ops::conv1d_cl(gpu, x_cl.gpu_buffer()?, packed.gpu_buffer()?,
+                                          bias.gpu_buffer()?, y_cl.gpu_buffer()?,
                                           cin, cout, ks, 1, stride, ks - stride, t_in, t_out);
             }
-            crate::gpu_ops::transpose(gpu, &y_cl, out.gpu_buffer()?, t_out, cout);
+            crate::gpu_ops::transpose(gpu, y_cl.gpu_buffer()?, out.gpu_buffer()?, t_out, cout);
             return Ok(out);
         }
         let weight = self.tensor(weight_name, [cout, cin * ks])?;
@@ -203,26 +207,39 @@ impl Codec {
         const KS: usize = 4;
         const STRIDE: usize = 2;
         let pad = KS - STRIDE;
-        let host = dev.read(x)?;
         // `pad_mode="replicate"` pads *both* ends. The left copy only shifts the
         // first frame, but the right one decides the last frame whenever the
         // input length is odd: its window reaches one sample past the signal, and
         // HF replicates the final sample there instead of reading a zero.
         let tail = KS;
         let padded_len = t_in + pad + tail;
-        let mut padded = vec![0.0f32; channels * padded_len];
-        for channel in 0..channels {
-            let src = &host[channel * t_in..(channel + 1) * t_in];
-            let dst = &mut padded[channel * padded_len..(channel + 1) * padded_len];
-            for slot in dst.iter_mut().take(pad) {
-                *slot = src[0]; // replicate the first frame
+        // On the card: this used to download the whole 512 x 43 x 4 B activation,
+        // pad it on the host and upload it again, inside the one encode stage the
+        // port was already 4.7x slower than cuDNN on.
+        let padded = match dev {
+            crate::device::Device::Gpu(gpu) => {
+                let padded = dev.uninit([channels, padded_len])?;
+                crate::gpu_ops::replicate_pad(gpu, x.gpu_buffer()?, padded.gpu_buffer()?,
+                                              channels, t_in, pad, tail);
+                padded
             }
-            dst[pad..pad + t_in].copy_from_slice(src);
-            for slot in dst[pad + t_in..].iter_mut() {
-                *slot = src[t_in - 1]; // replicate the last frame
+            crate::device::Device::Cpu => {
+                let host = dev.read(x)?;
+                let mut padded = vec![0.0f32; channels * padded_len];
+                for channel in 0..channels {
+                    let src = &host[channel * t_in..(channel + 1) * t_in];
+                    let dst = &mut padded[channel * padded_len..(channel + 1) * padded_len];
+                    for slot in dst.iter_mut().take(pad) {
+                        *slot = src[0]; // replicate the first frame
+                    }
+                    dst[pad..pad + t_in].copy_from_slice(src);
+                    for slot in dst[pad + t_in..].iter_mut() {
+                        *slot = src[t_in - 1]; // replicate the last frame
+                    }
+                }
+                dev.tensor([channels, padded_len], &padded)?
             }
-        }
-        let padded = dev.tensor([channels, padded_len], &padded)?;
+        };
 
         // The padding is materialised, so pad = 0 and the output length is the
         // reference's `ceil(input / stride)` — not derived from the padded length.

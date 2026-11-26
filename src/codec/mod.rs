@@ -125,6 +125,11 @@ pub struct Codec {
     /// Device tensors are created once per name; the SEANet stack alone is ~450
     /// tensors per decode otherwise.
     cache: RefCell<HashMap<String, Rc<Tensor>>>,
+    /// Host-side f32 blobs that are cheaper to keep than to rebuild: the
+    /// quantiser's codebook tables (2048 x 256 entries per layer) and its input
+    /// projections. `rvq_encode` used to recompute all sixteen from the
+    /// checkpoint on every call - 39 ms of a 132 ms encode.
+    host_cache: RefCell<HashMap<String, Rc<Vec<f32>>>>,
 }
 
 impl Codec {
@@ -145,6 +150,7 @@ impl Codec {
             dev,
             weights,
             cache: RefCell::new(HashMap::new()),
+            host_cache: RefCell::new(HashMap::new()),
         })
     }
 
@@ -156,6 +162,11 @@ impl Codec {
     /// Weight cache, exposed so stage modules can memoise packed weights.
     pub(crate) fn cache_ref(&self) -> &RefCell<HashMap<String, Rc<Tensor>>> {
         &self.cache
+    }
+
+    /// Host-side blob cache (see `host_cache`), exposed to the quantiser.
+    pub(crate) fn host_cache_ref(&self) -> &RefCell<HashMap<String, Rc<Vec<f32>>>> {
+        &self.host_cache
     }
 
     pub fn device(&self) -> &Device {
@@ -215,9 +226,10 @@ impl Codec {
             bail!("snake_beta_gpu is GPU-only");
         };
         let (ea, eb) = self.snake_tables(alpha_name, beta_name, channels)?;
-        let out = self.dev.copy(x)?;
-        crate::gpu_ops::snake_beta(gpu, out.gpu_buffer()?, ea.gpu_buffer()?, eb.gpu_buffer()?,
-                                   channels, x.shape()[1]);
+        // One src -> dst pass; `dev.copy` moved the whole activation too.
+        let out = self.dev.uninit(x.shape())?;
+        crate::gpu_ops::snake_beta_out(gpu, x.gpu_buffer()?, ea.gpu_buffer()?, eb.gpu_buffer()?,
+                                       out.gpu_buffer()?, channels, x.shape()[1]);
         Ok(out)
     }
 
@@ -278,13 +290,18 @@ impl Codec {
         // Transposed conv with ks == stride * taps == taps causal taps over the
         // phase rows, so it runs on the same register-blocked kernel the
         // forward convolutions use (8x8 per thread, inputs staged).
-        let x_cl = gpu.empty("tconv.x_cl", t_in * cin);
-        crate::gpu_ops::transpose(gpu, x.gpu_buffer()?, &x_cl, cin, t_in);
-        let y_cl = gpu.empty("tconv.y_cl", t_in * rows);
-        crate::gpu_ops::conv1d_reg8(gpu, &x_cl, w2.gpu_buffer()?, b_rows.gpu_buffer()?, &y_cl,
+        // Pooled scratch (owned: true) instead of a fresh Vulkan allocation per
+        // call: at block 4 these are 72 MB each, and allocate/free of that size
+        // was where the 6.8 -> 17.5 ms jitter came from.
+        let x_cl = self.dev.uninit([t_in, cin])?;
+        crate::gpu_ops::transpose(gpu, x.gpu_buffer()?, x_cl.gpu_buffer()?, cin, t_in);
+        let y_cl = self.dev.uninit([t_in, rows])?;
+        crate::gpu_ops::conv1d_reg8(gpu, x_cl.gpu_buffer()?, w2.gpu_buffer()?,
+                                    b_rows.gpu_buffer()?, y_cl.gpu_buffer()?,
                                     cin, rows, taps, 1, 1, taps - 1, t_in, t_in);
-        let out = self.dev.zeros([cout, t_in * stride])?;
-        crate::gpu_ops::phased_interleave(gpu, &y_cl, out.gpu_buffer()?, rows, stride, t_in);
+        let out = self.dev.uninit([cout, t_in * stride])?;
+        crate::gpu_ops::phased_interleave(gpu, y_cl.gpu_buffer()?, out.gpu_buffer()?, rows,
+                                          stride, t_in);
         Ok(out)
     }
 
@@ -300,19 +317,21 @@ impl Codec {
                                      self.cache.borrow().get("rvq_rest.usage")) {
             return Ok((t.clone(), u.clone()));
         }
+        // Built from the checkpoint bytes on the host and uploaded once. It used
+        // to upload each of the fifteen tables to the GPU individually, block on a
+        // `dev.read()` of it, concatenate the read-back, and re-upload - 54 MB of
+        // pure round trip per load.
         let mut tables = vec![0.0f32; rest * cfg.codebook_size * dim];
         let mut usage = vec![0.0f32; rest * cfg.codebook_size];
         for k in 0..rest {
-            let table = self.tensor(
-                &format!("decoder.quantizer.rvq_rest.vq.layers.{k}._codebook.embedding_sum"),
-                [cfg.codebook_size, dim])?;
+            let table = self.weights.get_f32(
+                &format!("decoder.quantizer.rvq_rest.vq.layers.{k}._codebook.embedding_sum"))?;
             let start = k * cfg.codebook_size * dim;
-            tables[start..start + cfg.codebook_size * dim].copy_from_slice(&self.dev.read(&table)?);
-            let u = self.vector(
-                &format!("decoder.quantizer.rvq_rest.vq.layers.{k}._codebook.cluster_usage"),
-                cfg.codebook_size)?;
+            tables[start..start + cfg.codebook_size * dim].copy_from_slice(&table);
+            let u = self.weights.get_f32(
+                &format!("decoder.quantizer.rvq_rest.vq.layers.{k}._codebook.cluster_usage"))?;
             let start = k * cfg.codebook_size;
-            usage[start..start + cfg.codebook_size].copy_from_slice(&self.dev.read(&u)?);
+            usage[start..start + cfg.codebook_size].copy_from_slice(&u[..cfg.codebook_size]);
         }
         let tables = Rc::new(self.dev.tensor([rest * cfg.codebook_size, dim], &tables)?);
         let usage = Rc::new(self.dev.tensor([rest * cfg.codebook_size, 1], &usage)?);
