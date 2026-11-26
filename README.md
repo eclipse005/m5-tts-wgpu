@@ -128,9 +128,12 @@ m5-tts synth … --output - | ffplay -f s16le -ar 24000 -ch_layout mono -
 | `--seed <n>` | Sampler seed, default `1234` |
 | `--max-audio-length-ms <ms>` | Reference semantics: one utterance of at most this long, truncated with a warning when it does not fit. Omit it for long text |
 
-The flag surface matches `infer.py` of the upstream repository apart from the
-two length knobs: `--max-audio-length-ms` keeps the reference's meaning, and
-omitting it enables long text (below).
+The flag names follow the upstream parser in `inference.py` (`inference_parser`),
+plus `--prompt-wav`/`--prompt-text` from `infer_clone.py` and `--speaker-id` from
+`infer_speaker.py`. Four flags have no upstream CLI counterpart because upstream
+takes them as `M5TTS.infer` keywords: `--temperature` and `--topk` (same `0.9` /
+`10` defaults), `--max-audio-length-ms` (same `40000` default; omitting it enables
+long text, below) and `--seed` (ours — the reference samples unseeded).
 
 ### Library
 
@@ -261,7 +264,7 @@ host needs it; inference is identical.
 
 ### Project status
 
-Functionally complete against `infer.py`: same arguments and checks, cloning and
+Functionally complete against `inference.py`: same arguments and checks, cloning and
 preset speakers, all six languages plus both dialects, the reference's text
 normalisation, and long text as a superset feature. **Streaming is not
 implemented**, because the reference does not expose it either — its `generate`

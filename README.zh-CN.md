@@ -120,8 +120,11 @@ m5-tts synth … --output - | ffplay -f s16le -ar 24000 -ch_layout mono -
 | `--seed <n>` | 采样种子，默认 `1234` |
 | `--max-audio-length-ms <ms>` | 参考语义：单条 utterance 最长这么多，装不下就截断并告警。不传则启用长稿模式 |
 
-除两个长度开关外，参数与上游 `infer.py` 对齐：`--max-audio-length-ms` 保留参考含义，
-不传它才是长稿模式（下面详述）。
+开关名沿用上游 `inference.py` 里的 `inference_parser`，加上 `infer_clone.py` 的
+`--prompt-wav`/`--prompt-text` 和 `infer_speaker.py` 的 `--speaker-id`。有四个开关上游命令行
+没有，它们在上游只是 `M5TTS.infer` 的关键字参数：`--temperature`、`--topk`（默认值同为 `0.9` /
+`10`）、`--max-audio-length-ms`（默认同为 `40000`，不传则是长稿模式，下面详述），以及
+`--seed`（本移植版新增，上游采样不带种子）。
 
 ### 作为库使用
 
@@ -229,7 +232,7 @@ NVIDIA、AMD、Intel、Apple 以及软件适配器上。对离散/集成显卡�
 
 ### 项目状态
 
-对 `infer.py` 功能完整：参数与校验一致，克隆与固定音色，六种语言加两种方言，参考实现的文本正则，
+对 `inference.py` 功能完整：参数与校验一致，克隆与固定音色，六种语言加两种方言，参考实现的文本正则，
 长文本作为超集特性。**未实现流式**——参考实现也没有暴露流式，它的 `generate` 在解码结束后一次性返回
 整段张量。上游的 ONNX 与 Android 路径未移植；模型目录只从本地读取（不做 Hugging Face 下载）。
 
