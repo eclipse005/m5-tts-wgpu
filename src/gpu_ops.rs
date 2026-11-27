@@ -2186,10 +2186,8 @@ fn qkv_attend_reference(
             k[t + head_dim / 2] = kb * c + ka * s;
         }
         let off = position * q_dim + qo;
-        for t in 0..head_dim {
-            ck[off + t] = k[t];
-            cv[off + t] = v[t];
-        }
+        ck[off..off + head_dim].copy_from_slice(&k[..head_dim]);
+        cv[off..off + head_dim].copy_from_slice(&v[..head_dim]);
         let len = position + 1;
         let scores: Vec<f64> = (0..len)
             .map(|j| {
@@ -3609,7 +3607,7 @@ pub fn self_check(gpu: &Gpu) -> CheckReport {
             let got = gpu.download(&outb, frames * q_dim);
             let mut want = vec![0.0f64; frames * q_dim];
             let scale = 1.0 / (head_dim as f64).sqrt();
-            let group = if kv_heads == 0 { 1 } else { heads / kv_heads };
+            let group = heads.checked_div(kv_heads).unwrap_or(1);
             for row in 0..frames {
                 let window = window as usize;
                 let start = select_start(row + 1, window);

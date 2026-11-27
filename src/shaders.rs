@@ -3974,11 +3974,6 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 }
 "#;
 
-/// BF16-weight GEMV that widens each bf16 to f32 and accumulates in exactly the
-/// same scalar order as `GEMV_F32` (lane, lane+32, ...). The existing packed
-/// BF16 GEMV uses four accumulators per lane; that is faster but can move a
-/// greedy argmax. This variant is for the LM heads/projection, where the numeric
-
 /// FP16-weight GEMV with f32 activations and accumulators.
 ///
 /// Every `vec4<f16>` weight load is widened with `vec4<f32>()` before use.
@@ -4073,8 +4068,6 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     }
 }
 "#;
-
-/// Ordered-BF16 variant of NORM_GEMV for backbone QKV. Same 64-lane norm and
 
 /// Sum of the sixteen audio embedding rows for one frame.
 ///

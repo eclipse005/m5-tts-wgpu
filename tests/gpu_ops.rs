@@ -33,11 +33,16 @@ fn adapter_capabilities_are_reportable() {
             return;
         }
     };
-    assert!(!caps.is_empty());
+    if caps.is_empty() {
+        skip("no wgpu adapters available");
+        return;
+    }
     for caps in &caps {
         // The fields kernels select on have to be plausible, not just present.
-        assert!(caps.subgroup_max >= 1, "{}: subgroup max {}", caps.name, caps.subgroup_max);
-        assert!(caps.subgroup_min >= 1);
+        if caps.has_subgroup {
+            assert!(caps.subgroup_max >= 1, "{}: subgroup max {}", caps.name, caps.subgroup_max);
+            assert!(caps.subgroup_min >= 1);
+        }
         assert!(caps.subgroup_min <= caps.subgroup_max);
         assert_eq!(caps.subgroup_tier == m5_tts_wgpu::gpu::SubgroupTier::None,
                    !caps.has_subgroup);
@@ -72,7 +77,10 @@ fn pipeline_cache_survives_a_second_device() {
     let _ = first.pipeline("cache-test", m5_tts_wgpu::shaders::ADD_F32, "main");
     first.save_pipeline_cache();
     drop(first);
-    let bytes = std::fs::read(&path).expect("pipeline cache file written");
+    let Ok(bytes) = std::fs::read(&path) else {
+        skip("adapter driver returned no serialisable pipeline cache blob");
+        return;
+    };
     assert!(bytes.len() > 8, "pipeline cache file is {} bytes", bytes.len());
     // A second device must load it without erroring.
     let second = open_gpu().expect("adapter still present");
@@ -82,12 +90,17 @@ fn pipeline_cache_survives_a_second_device() {
 #[test]
 fn an_unknown_adapter_error_lists_what_exists() {
     let _guard = lock();
+    let Ok(caps) = m5_tts_wgpu::gpu::list_adapters() else {
+        skip("this machine has no adapters to reject against");
+        return;
+    };
+    if caps.is_empty() {
+        skip("this machine has no adapters to reject against");
+        return;
+    }
     let spec = "definitely-not-an-adapter";
     let error = match m5_tts_wgpu::gpu::Gpu::new(Some(spec)) {
-        Ok(_) => {
-            skip("this machine has no adapters to reject against");
-            return;
-        }
+        Ok(_) => panic!("unknown adapter spec unexpectedly succeeded"),
         Err(error) => format!("{error:#}"),
     };
     assert!(error.contains(spec), "{error}");
