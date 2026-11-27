@@ -10,8 +10,8 @@ use anyhow::Result;
 
 use super::Codec;
 use crate::device::{Device, Tensor};
-use std::rc::Rc;
 use crate::ops;
+use std::rc::Rc;
 
 /// One transformer layer's weights, resolved once per decode.
 struct LayerWeights {
@@ -66,12 +66,32 @@ fn layer(codec: &Codec, w: &LayerWeights, x: &Tensor, frames: usize) -> Result<T
     ops::linear(dev, &normed, &w.q, None, &mut q)?;
     ops::linear(dev, &normed, &w.k, None, &mut k)?;
     ops::linear(dev, &normed, &w.v, None, &mut v)?;
-    ops::rope(dev, &mut q, cfg.num_attention_heads, cfg.head_dim, cfg.rope_theta)?;
-    ops::rope(dev, &mut k, cfg.num_attention_heads, cfg.head_dim, cfg.rope_theta)?;
+    ops::rope(
+        dev,
+        &mut q,
+        cfg.num_attention_heads,
+        cfg.head_dim,
+        cfg.rope_theta,
+    )?;
+    ops::rope(
+        dev,
+        &mut k,
+        cfg.num_attention_heads,
+        cfg.head_dim,
+        cfg.rope_theta,
+    )?;
 
     let mut attended = dev.uninit([frames, q_dim])?;
-    ops::attention(dev, &q, &k, &v, &mut attended, cfg.num_attention_heads, cfg.head_dim,
-                   cfg.sliding_window)?;
+    ops::attention(
+        dev,
+        &q,
+        &k,
+        &v,
+        &mut attended,
+        cfg.num_attention_heads,
+        cfg.head_dim,
+        cfg.sliding_window,
+    )?;
     let mut projected = dev.uninit([frames, hidden])?;
     ops::linear(dev, &attended, &w.o, None, &mut projected)?;
     let mut x1 = dev.uninit([frames, hidden])?;
@@ -99,7 +119,10 @@ impl Codec {
         let cfg = &self.cfg;
         let [frames, latent] = x.shape();
 
-        let in_weight = self.tensor("decoder.pre_transformer.input_proj.weight", [cfg.hidden_size, latent])?;
+        let in_weight = self.tensor(
+            "decoder.pre_transformer.input_proj.weight",
+            [cfg.hidden_size, latent],
+        )?;
         let in_bias = self.vector("decoder.pre_transformer.input_proj.bias", cfg.hidden_size)?;
         let mut hidden = dev.uninit([frames, cfg.hidden_size])?;
         ops::linear(dev, x, &in_weight, Some(&in_bias), &mut hidden)?;
@@ -112,7 +135,10 @@ impl Codec {
         let norm = self.vector("decoder.pre_transformer.norm.weight", cfg.hidden_size)?;
         let mut normed = dev.uninit([frames, cfg.hidden_size])?;
         ops::rms_norm(dev, &hidden, &norm, &mut normed, cfg.rms_norm_eps)?;
-        let out_weight = self.tensor("decoder.pre_transformer.output_proj.weight", [latent, cfg.hidden_size])?;
+        let out_weight = self.tensor(
+            "decoder.pre_transformer.output_proj.weight",
+            [latent, cfg.hidden_size],
+        )?;
         let out_bias = self.vector("decoder.pre_transformer.output_proj.bias", latent)?;
         let mut out = dev.uninit([frames, latent])?;
         ops::linear(dev, &normed, &out_weight, Some(&out_bias), &mut out)?;

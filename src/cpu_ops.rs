@@ -18,7 +18,13 @@ fn wide_enough(n: usize) -> bool {
 }
 
 /// `y[m,n] = sum_k x[m,k] * w[n,k] + bias[n]`, weight rows are `[out, in]`.
-pub fn linear(x: &[f32], w: &[f32], bias: Option<&[f32]>, y: &mut [f32], (m, n, k): (usize, usize, usize)) {
+pub fn linear(
+    x: &[f32],
+    w: &[f32],
+    bias: Option<&[f32]>,
+    y: &mut [f32],
+    (m, n, k): (usize, usize, usize),
+) {
     // `ops` validates shapes; the assertion documents the contract.
     debug_assert_eq!((x.len(), w.len(), y.len()), (m * k, n * k, m * n));
     // Decode is m = 1: parallelising over rows would leave one thread doing all
@@ -77,8 +83,22 @@ pub fn linear(x: &[f32], w: &[f32], bias: Option<&[f32]>, y: &mut [f32], (m, n, 
 /// with the weight in a register. The naive per-output form re-read the same
 /// window `cout` times and was the whole codec's bottleneck.
 #[allow(clippy::too_many_arguments)]
-pub fn conv1d(x: &[f32], w: &[f32], bias: &[f32], y: &mut [f32],
-              (cin, cout, ks, dilation, stride, pad, t_in, t_out): (usize, usize, usize, usize, usize, usize, usize, usize)) {
+pub fn conv1d(
+    x: &[f32],
+    w: &[f32],
+    bias: &[f32],
+    y: &mut [f32],
+    (cin, cout, ks, dilation, stride, pad, t_in, t_out): (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ),
+) {
     // A/B'd via seanet_probe variant 1 at the block-4 shape (same-process):
     // 128 -> 107 ms, 512 -> 60 ms (406 GFLOP/s): staging forks amortise while
     // the staged window (96 ch x 518 x 4 B = 200 KB) stays under L2.
@@ -113,63 +133,86 @@ pub fn conv1d(x: &[f32], w: &[f32], bias: &[f32], y: &mut [f32],
         // (~60 GFLOP/s in situ versus 212 standalone).
         const CO: usize = 4;
         if vectorised && cout % CO == 0 {
-            y.par_chunks_mut(t_out * CO).enumerate().for_each(|(block, out_block)| {
-                let co0 = block * CO;
-                let mut acc = vec![0.0f32; CO * tn];
-                for ci in 0..cin {
-                    let base = ci * len;
-                    let rows: [&[f32]; CO] = std::array::from_fn(|r| {
-                        let start = (co0 + r) * cin * ks + ci * ks;
-                        &w[start..start + ks]
-                    });
-                    // SAFETY: guarded by `avx2_available()`.
-                    unsafe { conv_block4_avx2(&window[base..base + len], &rows, &mut acc, tn, ks, dilation) };
-                }
-                for r in 0..CO {
-                    let lane = &acc[r * tn..(r + 1) * tn];
-                    let dst = &mut out_block[r * t_out + t0..r * t_out + t0 + tn];
-                    for (slot, value) in dst.iter_mut().zip(lane) {
-                        *slot = value + bias[co0 + r];
+            y.par_chunks_mut(t_out * CO)
+                .enumerate()
+                .for_each(|(block, out_block)| {
+                    let co0 = block * CO;
+                    let mut acc = vec![0.0f32; CO * tn];
+                    for ci in 0..cin {
+                        let base = ci * len;
+                        let rows: [&[f32]; CO] = std::array::from_fn(|r| {
+                            let start = (co0 + r) * cin * ks + ci * ks;
+                            &w[start..start + ks]
+                        });
+                        // SAFETY: guarded by `avx2_available()`.
+                        unsafe {
+                            conv_block4_avx2(
+                                &window[base..base + len],
+                                &rows,
+                                &mut acc,
+                                tn,
+                                ks,
+                                dilation,
+                            )
+                        };
                     }
-                }
-            });
+                    for r in 0..CO {
+                        let lane = &acc[r * tn..(r + 1) * tn];
+                        let dst = &mut out_block[r * t_out + t0..r * t_out + t0 + tn];
+                        for (slot, value) in dst.iter_mut().zip(lane) {
+                            *slot = value + bias[co0 + r];
+                        }
+                    }
+                });
             continue;
         }
-        y.par_chunks_mut(t_out).enumerate().take(cout).for_each(|(co, out)| {
-            let mut acc = vec![0.0f32; tn];
-            for ci in 0..cin {
-                let base = ci * len;
-                let wrow = &w[(co * cin + ci) * ks..(co * cin + ci) * ks + ks];
-                if vectorised {
-                    // SAFETY: guarded by `avx2_available()` above.
-                    unsafe { conv_block_avx2(&window[base..base + len], wrow, &mut acc, tn, ks, dilation) };
-                } else {
-                    // Slice-paired loop: equal-length `zip` is what lets the compiler
-                    // vectorise on every target (x86 baseline SSE2, ARM NEON), not
-                    // just where the hand-written AVX2 path is available.
-                    for (k, &wv) in wrow.iter().enumerate().take(ks) {
-                        let off = k * dilation;
-                        if stride == 1 {
-                            let src = &window[base + off..base + off + tn];
-                            for (slot, value) in acc.iter_mut().zip(src) {
-                                *slot += value * wv;
-                            }
-                        } else {
-                            // Last tapped sample is (tn-1)*stride + off, not tn*stride.
-                            let src = &window[base + off..base + off + (tn - 1) * stride + 1];
-                            // `chunks`, not `chunks_exact`: the tail chunk holds the
-                            // final (partial-stride) sample.
-                            for (slot, value) in acc.iter_mut().zip(src.chunks(stride)) {
-                                *slot += value[0] * wv;
+        y.par_chunks_mut(t_out)
+            .enumerate()
+            .take(cout)
+            .for_each(|(co, out)| {
+                let mut acc = vec![0.0f32; tn];
+                for ci in 0..cin {
+                    let base = ci * len;
+                    let wrow = &w[(co * cin + ci) * ks..(co * cin + ci) * ks + ks];
+                    if vectorised {
+                        // SAFETY: guarded by `avx2_available()` above.
+                        unsafe {
+                            conv_block_avx2(
+                                &window[base..base + len],
+                                wrow,
+                                &mut acc,
+                                tn,
+                                ks,
+                                dilation,
+                            )
+                        };
+                    } else {
+                        // Slice-paired loop: equal-length `zip` is what lets the compiler
+                        // vectorise on every target (x86 baseline SSE2, ARM NEON), not
+                        // just where the hand-written AVX2 path is available.
+                        for (k, &wv) in wrow.iter().enumerate().take(ks) {
+                            let off = k * dilation;
+                            if stride == 1 {
+                                let src = &window[base + off..base + off + tn];
+                                for (slot, value) in acc.iter_mut().zip(src) {
+                                    *slot += value * wv;
+                                }
+                            } else {
+                                // Last tapped sample is (tn-1)*stride + off, not tn*stride.
+                                let src = &window[base + off..base + off + (tn - 1) * stride + 1];
+                                // `chunks`, not `chunks_exact`: the tail chunk holds the
+                                // final (partial-stride) sample.
+                                for (slot, value) in acc.iter_mut().zip(src.chunks(stride)) {
+                                    *slot += value[0] * wv;
+                                }
                             }
                         }
                     }
                 }
-            }
-            for (j, slot) in acc.iter().enumerate() {
-                out[t0 + j] = slot + bias[co];
-            }
-        });
+                for (j, slot) in acc.iter().enumerate() {
+                    out[t0 + j] = slot + bias[co];
+                }
+            });
     }
 }
 
@@ -177,8 +220,14 @@ pub fn conv1d(x: &[f32], w: &[f32], bias: &[f32], y: &mut [f32],
 ///
 /// Fused into one pass: the previous version copied the tensor and then ran the
 /// activation over it, which on the last SEANet block is a redundant 41 MB copy.
-pub fn snake_beta_into(x: &[f32], y: &mut [f32], alpha: &[f32], beta: &[f32],
-                       channels: usize, time: usize) {
+pub fn snake_beta_into(
+    x: &[f32],
+    y: &mut [f32],
+    alpha: &[f32],
+    beta: &[f32],
+    channels: usize,
+    time: usize,
+) {
     if beta.len() < channels || alpha.len() < channels {
         return;
     }
@@ -197,26 +246,30 @@ pub fn snake_beta_into(x: &[f32], y: &mut [f32], alpha: &[f32], beta: &[f32],
         });
 }
 
-
 /// SnakeBeta in place (kept for callers that already own a copy).
 pub fn snake_beta(x: &mut [f32], alpha: &[f32], beta: &[f32], channels: usize, time: usize) {
     if beta.len() < channels || alpha.len() < channels {
         return;
     }
-    x.par_chunks_mut(time).enumerate().take(channels).for_each(|(c, row)| {
-        let a = alpha[c].exp();
-        let b = beta[c].exp() + 1e-9;
-        for v in row.iter_mut() {
-            let s = (*v * a).sin();
-            *v += s * s / b;
-        }
-    });
+    x.par_chunks_mut(time)
+        .enumerate()
+        .take(channels)
+        .for_each(|(c, row)| {
+            let a = alpha[c].exp();
+            let b = beta[c].exp() + 1e-9;
+            for v in row.iter_mut() {
+                let s = (*v * a).sin();
+                *v += s * s / b;
+            }
+        });
 }
 
 /// `y = a + b`.
 pub fn add(a: &[f32], b: &[f32], y: &mut [f32]) {
     if wide_enough(y.len()) {
-        y.par_iter_mut().zip(a.par_iter().zip(b.par_iter())).with_min_len(16)
+        y.par_iter_mut()
+            .zip(a.par_iter().zip(b.par_iter()))
+            .with_min_len(16)
             .for_each(|(o, (x, z))| *o = x + z);
     } else {
         for ((o, x), z) in y.iter_mut().zip(a).zip(b) {
@@ -228,7 +281,10 @@ pub fn add(a: &[f32], b: &[f32], y: &mut [f32]) {
 /// `y += x` (residual connections in the codec).
 pub fn residual(y: &mut [f32], x: &[f32]) {
     if wide_enough(y.len()) {
-        y.par_iter_mut().zip(x.par_iter()).with_min_len(16).for_each(|(o, v)| *o += v);
+        y.par_iter_mut()
+            .zip(x.par_iter())
+            .with_min_len(16)
+            .for_each(|(o, v)| *o += v);
     } else {
         for (o, v) in y.iter_mut().zip(x) {
             *o += v;
@@ -241,9 +297,20 @@ pub fn residual(y: &mut [f32], x: &[f32]) {
 /// Tables are addressed *relative to the group* (`cb - k_start`), because
 /// `rvq_rest` ships one table per codebook and we stack only its own fifteen.
 #[allow(clippy::too_many_arguments)]
-pub fn gather_sum(codes: &[u32], tables: &[f32], usage: &[f32], out: &mut [f32],
-                  (dim, frames, k_start, k_count, codebook_size, num_codebooks):
-                      (usize, usize, usize, usize, usize, usize)) {
+pub fn gather_sum(
+    codes: &[u32],
+    tables: &[f32],
+    usage: &[f32],
+    out: &mut [f32],
+    (dim, frames, k_start, k_count, codebook_size, num_codebooks): (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ),
+) {
     // Output is `[dim, frames]`, so the linear index is `d * frames + t`.
     out.par_iter_mut().enumerate().for_each(|(idx, slot_out)| {
         let d = idx / frames;
@@ -287,7 +354,15 @@ pub fn rms_norm(x: &[f32], w: &[f32], y: &mut [f32], rows: usize, cols: usize, e
 }
 
 /// Row-wise LayerNorm with affine parameters.
-pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32], rows: usize, cols: usize, eps: f32) {
+pub fn layer_norm(
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    y: &mut [f32],
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
     let body = |(r, out): (usize, &mut [f32])| {
         let row = &x[r * cols..(r + 1) * cols];
         let mean = row.iter().sum::<f32>() / cols as f32;
@@ -308,7 +383,10 @@ pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32], rows: usize, c
 pub fn silu_mul(gate: &[f32], up: &[f32], y: &mut [f32]) {
     let body = |(o, (g, u)): (&mut f32, (&f32, &f32))| *o = (g / (1.0 + (-g).exp())) * u;
     if wide_enough(y.len()) {
-        y.par_iter_mut().zip(gate.par_iter().zip(up.par_iter())).with_min_len(16).for_each(body);
+        y.par_iter_mut()
+            .zip(gate.par_iter().zip(up.par_iter()))
+            .with_min_len(16)
+            .for_each(body);
     } else {
         y.iter_mut().zip(gate.iter().zip(up)).for_each(body);
     }
@@ -363,7 +441,10 @@ pub fn rope(x: &mut [f32], frames: usize, heads: usize, head_dim: usize, theta: 
         }
     };
     if wide_enough(x.len()) {
-        x.par_chunks_mut(stride).enumerate().take(frames).for_each(body);
+        x.par_chunks_mut(stride)
+            .enumerate()
+            .take(frames)
+            .for_each(body);
     } else {
         x.chunks_mut(stride).enumerate().take(frames).for_each(body);
     }
@@ -371,54 +452,83 @@ pub fn rope(x: &mut [f32], frames: usize, heads: usize, head_dim: usize, theta: 
 
 /// Causal sliding-window attention over `[T, heads*head_dim]`.
 #[allow(clippy::too_many_arguments)]
-pub fn attention(q: &[f32], k: &[f32], v: &[f32], out: &mut [f32],
-                 frames: usize, heads: usize, head_dim: usize, window: usize) {
+pub fn attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    frames: usize,
+    heads: usize,
+    head_dim: usize,
+    window: usize,
+) {
     let stride = heads * head_dim;
     let scale = 1.0 / (head_dim as f32).sqrt();
-    out.par_chunks_mut(stride).enumerate().take(frames).for_each(|(t, row)| {
-        let start = (t + 1).saturating_sub(window);
-        let span = t + 1 - start;
-        let mut scores = vec![0.0f32; span];
-        for (h, head) in (0..heads).enumerate() {
-            let qo = head * head_dim;
-            let mut maxs = f32::NEG_INFINITY;
-            for (j, kpos) in (start..=t).enumerate() {
-                let ko = kpos * stride + qo;
-                let mut acc = 0.0f32;
-                for i in 0..head_dim {
-                    acc += q[t * stride + qo + i] * k[ko + i];
-                }
-                scores[j] = acc * scale;
-                maxs = maxs.max(scores[j]);
-            }
-            let sum: f32 = scores.iter_mut().map(|s| { *s = (*s - maxs).exp(); *s }).sum();
-            let inv = 1.0 / sum;
-            for i in 0..head_dim {
-                let mut acc = 0.0f32;
+    out.par_chunks_mut(stride)
+        .enumerate()
+        .take(frames)
+        .for_each(|(t, row)| {
+            let start = (t + 1).saturating_sub(window);
+            let span = t + 1 - start;
+            let mut scores = vec![0.0f32; span];
+            for (h, head) in (0..heads).enumerate() {
+                let qo = head * head_dim;
+                let mut maxs = f32::NEG_INFINITY;
                 for (j, kpos) in (start..=t).enumerate() {
-                    acc += scores[j] * inv * v[kpos * stride + qo + i];
+                    let ko = kpos * stride + qo;
+                    let mut acc = 0.0f32;
+                    for i in 0..head_dim {
+                        acc += q[t * stride + qo + i] * k[ko + i];
+                    }
+                    scores[j] = acc * scale;
+                    maxs = maxs.max(scores[j]);
                 }
-                row[h * head_dim + i] = acc;
+                let sum: f32 = scores
+                    .iter_mut()
+                    .map(|s| {
+                        *s = (*s - maxs).exp();
+                        *s
+                    })
+                    .sum();
+                let inv = 1.0 / sum;
+                for i in 0..head_dim {
+                    let mut acc = 0.0f32;
+                    for (j, kpos) in (start..=t).enumerate() {
+                        acc += scores[j] * inv * v[kpos * stride + qo + i];
+                    }
+                    row[h * head_dim + i] = acc;
+                }
             }
-        }
-    });
+        });
 }
 
 /// Depthwise causal conv1d (`groups == channels`).
-pub fn conv1d_depthwise(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32],
-                       channels: usize, ks: usize, pad: usize, t_in: usize, t_out: usize) {
-    y.par_chunks_mut(t_out).enumerate().take(channels).for_each(|(c, out)| {
-        for (t, slot) in out.iter_mut().enumerate() {
-            let mut acc = 0.0f32;
-            for k in 0..ks {
-                let src = t as isize + k as isize - pad as isize;
-                if src >= 0 && (src as usize) < t_in {
-                    acc += x[c * t_in + src as usize] * w[c * ks + k];
+pub fn conv1d_depthwise(
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    y: &mut [f32],
+    channels: usize,
+    ks: usize,
+    pad: usize,
+    t_in: usize,
+    t_out: usize,
+) {
+    y.par_chunks_mut(t_out)
+        .enumerate()
+        .take(channels)
+        .for_each(|(c, out)| {
+            for (t, slot) in out.iter_mut().enumerate() {
+                let mut acc = 0.0f32;
+                for k in 0..ks {
+                    let src = t as isize + k as isize - pad as isize;
+                    if src >= 0 && (src as usize) < t_in {
+                        acc += x[c * t_in + src as usize] * w[c * ks + k];
+                    }
                 }
+                *slot = acc + b[c];
             }
-            *slot = acc + b[c];
-        }
-    });
+        });
 }
 
 /// Transposed conv1d with `[in, out, kernel]` weights, output length `t_in * stride`.
@@ -429,9 +539,21 @@ pub fn conv1d_depthwise(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32],
 /// (the latent upsamplers). The naive gather read `taps x cin` strided values per
 /// output; this walks time contiguously instead.
 #[allow(clippy::too_many_arguments)]
-pub fn conv_transpose1d(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32],
-                        cin: usize, cout: usize, ks: usize, stride: usize, t_in: usize) {
-    debug_assert!(ks >= stride && ks <= 2 * stride, "unexpected kernel/stride {ks}/{stride}");
+pub fn conv_transpose1d(
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    y: &mut [f32],
+    cin: usize,
+    cout: usize,
+    ks: usize,
+    stride: usize,
+    t_in: usize,
+) {
+    debug_assert!(
+        ks >= stride && ks <= 2 * stride,
+        "unexpected kernel/stride {ks}/{stride}"
+    );
     let taps = ks.div_ceil(stride);
     let t_out = t_in * stride;
     const BLOCK: usize = 512;
@@ -508,9 +630,22 @@ pub fn conv_transpose1d(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32],
 /// full-size intermediate plus an interleave pass, and both replace the
 /// hand-rolled scatter loop (~80 GFLOP/s). The intermediate is row-major in
 /// `[co, q]`: row `co*stride + q`.
-pub fn conv_transpose1d_phased(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32],
-                               cin: usize, cout: usize, ks: usize, stride: usize, t_in: usize) {
-    debug_assert_eq!(ks, 2 * stride, "phased form needs ks == 2*stride, got {ks}/{stride}");
+pub fn conv_transpose1d_phased(
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    y: &mut [f32],
+    cin: usize,
+    cout: usize,
+    ks: usize,
+    stride: usize,
+    t_in: usize,
+) {
+    debug_assert_eq!(
+        ks,
+        2 * stride,
+        "phased form needs ks == 2*stride, got {ks}/{stride}"
+    );
     let t_out = t_in * stride;
     let rows_total = cout * stride;
     let mut tmp = vec![0.0f32; rows_total * t_in];
@@ -532,7 +667,13 @@ pub fn conv_transpose1d_phased(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32],
             }
         }
         let b2: Vec<f32> = (0..rows_total).map(|row| b[row / stride]).collect();
-        conv1d(x, &w2, &b2, &mut tmp, (cin, rows_total, 2, 1, 1, 1, t_in, t_in));
+        conv1d(
+            x,
+            &w2,
+            &b2,
+            &mut tmp,
+            (cin, rows_total, 2, 1, 1, 1, t_in, t_in),
+        );
     }
 
     // `y[co, m*stride + q] = tmp[(co*stride + q)*t_in + m]`. A small staging tile
@@ -570,46 +711,57 @@ pub fn conv_transpose1d_phased(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32],
 /// line holding (ci, co) carries every phase's taps, so there is no repack.
 /// `tmp` rows are `[co, q]` = `co*stride + q`.
 #[allow(clippy::too_many_arguments)]
-pub fn conv_transpose_phased_co_outer(x: &[f32], w: &[f32], b: &[f32], tmp: &mut [f32],
-                                             cin: usize, cout: usize, ks: usize, stride: usize,
-                                             t_in: usize) {
+pub fn conv_transpose_phased_co_outer(
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    tmp: &mut [f32],
+    cin: usize,
+    cout: usize,
+    ks: usize,
+    stride: usize,
+    t_in: usize,
+) {
     const CO: usize = 4;
     // One chunk = CO output channels x all their phase rows.
-    tmp.par_chunks_mut(t_in * CO * stride).enumerate().for_each(|(block, out_chunk)| {
-        let co0 = block * CO;
-        let cos = CO.min(cout - co0);
-        // Bias first, then accumulate the two-tap conv over every input channel.
-        for r in 0..cos {
-            let bv = b[co0 + r];
-            for q in 0..stride {
-                let acc = &mut out_chunk[(r * stride + q) * t_in..(r * stride + q + 1) * t_in];
-                acc.iter_mut().for_each(|slot| *slot = bv);
-            }
-        }
-        for ci in 0..cin {
-            let xr = &x[ci * t_in..(ci + 1) * t_in];
+    tmp.par_chunks_mut(t_in * CO * stride)
+        .enumerate()
+        .for_each(|(block, out_chunk)| {
+            let co0 = block * CO;
+            let cos = CO.min(cout - co0);
+            // Bias first, then accumulate the two-tap conv over every input channel.
             for r in 0..cos {
-                // One 64 B line holds all `ks` taps for (ci, co): reused by every
-                // phase of this output channel.
-                let line = &w[(ci * cout + co0 + r) * ks..][..ks];
+                let bv = b[co0 + r];
                 for q in 0..stride {
-                    let w0 = line[q + stride]; // multiplies x[m-1]
-                    let w1 = line[q]; // multiplies x[m]
                     let acc = &mut out_chunk[(r * stride + q) * t_in..(r * stride + q + 1) * t_in];
-                    // y[m] = x[m-1]*w0 + x[m]*w1; equal-length zips vectorise on
-                    // any target ISA (same trick as conv1d's fallback).
-                    acc[0] += xr[0] * w1;
-                    if t_in > 1 {
-                        let prev = &xr[..t_in - 1];
-                        let cur = &xr[1..];
-                        for (a, (p, c)) in acc[1..].iter_mut().zip(prev.iter().zip(cur)) {
-                            *a += p * w0 + c * w1;
+                    acc.iter_mut().for_each(|slot| *slot = bv);
+                }
+            }
+            for ci in 0..cin {
+                let xr = &x[ci * t_in..(ci + 1) * t_in];
+                for r in 0..cos {
+                    // One 64 B line holds all `ks` taps for (ci, co): reused by every
+                    // phase of this output channel.
+                    let line = &w[(ci * cout + co0 + r) * ks..][..ks];
+                    for q in 0..stride {
+                        let w0 = line[q + stride]; // multiplies x[m-1]
+                        let w1 = line[q]; // multiplies x[m]
+                        let acc =
+                            &mut out_chunk[(r * stride + q) * t_in..(r * stride + q + 1) * t_in];
+                        // y[m] = x[m-1]*w0 + x[m]*w1; equal-length zips vectorise on
+                        // any target ISA (same trick as conv1d's fallback).
+                        acc[0] += xr[0] * w1;
+                        if t_in > 1 {
+                            let prev = &xr[..t_in - 1];
+                            let cur = &xr[1..];
+                            for (a, (p, c)) in acc[1..].iter_mut().zip(prev.iter().zip(cur)) {
+                                *a += p * w0 + c * w1;
+                            }
                         }
                     }
                 }
             }
-        }
-    });
+        });
 }
 
 /// Exact GELU: `0.5 x (1 + erf(x / sqrt 2))`.
@@ -625,7 +777,8 @@ fn erf(v: f32) -> f32 {
     let ax = v.abs();
     let t = 1.0 / (1.0 + 0.3275911 * ax);
     let y = 1.0
-        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592)
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+            + 0.254829592)
             * t
             * (-ax * ax).exp();
     sign * y
@@ -638,37 +791,47 @@ pub fn write_rows(dst: &mut [f32], src: &[f32], cols: usize, offset: usize) {
 }
 
 /// Single-query attention over a KV cache of `len` rows.
-pub fn attention_decode(q: &[f32], k: &[f32], v: &[f32], out: &mut [f32],
-                        len: usize, heads: usize, head_dim: usize) {
+pub fn attention_decode(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    len: usize,
+    heads: usize,
+    head_dim: usize,
+) {
     let stride = heads * head_dim;
     let scale = 1.0 / (head_dim as f32).sqrt();
-    out.par_chunks_mut(head_dim).enumerate().take(heads).for_each(|(head, dst)| {
-        let qo = head * head_dim;
-        let mut scores = vec![0.0f32; len];
-        let mut maxs = f32::NEG_INFINITY;
-        for (j, score) in scores.iter_mut().enumerate() {
-            let ko = j * stride + qo;
-            let mut acc = 0.0f32;
+    out.par_chunks_mut(head_dim)
+        .enumerate()
+        .take(heads)
+        .for_each(|(head, dst)| {
+            let qo = head * head_dim;
+            let mut scores = vec![0.0f32; len];
+            let mut maxs = f32::NEG_INFINITY;
+            for (j, score) in scores.iter_mut().enumerate() {
+                let ko = j * stride + qo;
+                let mut acc = 0.0f32;
+                for i in 0..head_dim {
+                    acc += q[qo + i] * k[ko + i];
+                }
+                *score = acc * scale;
+                maxs = maxs.max(*score);
+            }
+            let mut sum = 0.0f32;
+            for score in scores.iter_mut() {
+                *score = (*score - maxs).exp();
+                sum += *score;
+            }
+            let inv = 1.0 / sum;
             for i in 0..head_dim {
-                acc += q[qo + i] * k[ko + i];
+                let mut acc = 0.0f32;
+                for (j, score) in scores.iter().enumerate() {
+                    acc += score * v[j * stride + qo + i];
+                }
+                dst[i] = acc * inv;
             }
-            *score = acc * scale;
-            maxs = maxs.max(*score);
-        }
-        let mut sum = 0.0f32;
-        for score in scores.iter_mut() {
-            *score = (*score - maxs).exp();
-            sum += *score;
-        }
-        let inv = 1.0 / sum;
-        for i in 0..head_dim {
-            let mut acc = 0.0f32;
-            for (j, score) in scores.iter().enumerate() {
-                acc += score * v[j * stride + qo + i];
-            }
-            dst[i] = acc * inv;
-        }
-    });
+        });
 }
 
 /// Fused decode-step attention block: RMS-norm -> q/k/v projection -> rope ->
@@ -682,13 +845,25 @@ pub fn attention_decode(q: &[f32], k: &[f32], v: &[f32], out: &mut [f32],
 /// [`rope_tabled`] + [`repeat_kv`] + [`write_rows`] + [`attention_decode`], so
 /// results are bit-identical.
 #[allow(clippy::too_many_arguments)]
-pub fn qkv_attend_bf16(x: &[f32], norm_w: &[f32], qkv_w: &[u8], cache_k: &mut [f32],
-                       cache_v: &mut [f32], attended: &mut [f32], cos: &[f32], sin: &[f32],
-                       position: usize, heads: usize, kv_heads: usize, head_dim: usize,
-                       cols: usize, eps: f32) {
+pub fn qkv_attend_bf16(
+    x: &[f32],
+    norm_w: &[f32],
+    qkv_w: &[u8],
+    cache_k: &mut [f32],
+    cache_v: &mut [f32],
+    attended: &mut [f32],
+    cos: &[f32],
+    sin: &[f32],
+    position: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    cols: usize,
+    eps: f32,
+) {
     let q_rows = heads * head_dim;
     let kv_rows = kv_heads * head_dim;
-    let stride = kv_heads * head_dim;  // compact GQA cache layout
+    let stride = kv_heads * head_dim; // compact GQA cache layout
     let scale = 1.0 / (head_dim as f32).sqrt();
     let kv_per_head = heads / kv_heads;
 
@@ -729,65 +904,79 @@ pub fn qkv_attend_bf16(x: &[f32], norm_w: &[f32], qkv_w: &[u8], cache_k: &mut [f
         cur_v[ko..ko + head_dim].copy_from_slice(&v);
         kv_slots.push((k, v));
     }
-    attended.par_chunks_mut(head_dim).enumerate().take(heads)
+    attended
+        .par_chunks_mut(head_dim)
+        .enumerate()
+        .take(heads)
         .for_each(|(h, out)| {
-        let kvh = h / kv_per_head;
-        let kv_head_off = kvh * head_dim;
-        let (k_slot, v_slot) = &kv_slots[kvh];
-        let qo = h * head_dim;
-        let mut q = vec![0.0f32; head_dim];
-        for (i, qv) in q.iter_mut().enumerate() {
-            let row = (qo + i) * cols * 2;
-            *qv = dot_bf16(&normed, &qkv_w[row..row + cols * 2], cols);
-        }
-        // Rope this query head in place (rotate-half, table-driven).
-        for j in 0..head_dim / 2 {
-            let (c, sn) = (cos[j], sin[j]);
-            let (a, b) = (q[j], q[j + head_dim / 2]);
-            q[j] = a * c - b * sn;
-            q[j + head_dim / 2] = b * c + a * sn;
-        }
-        // Attend over rows 0..=position: history from the cache, the current row
-        // (just appended) from this task's own slot.
-        let mut scores = vec![0.0f32; len_hist + 1];
-        let mut maxs = f32::NEG_INFINITY;
-        for (j, score) in scores.iter_mut().enumerate().take(len_hist) {
-            let ko = j * stride + kv_head_off;
-            let mut acc = 0.0f32;
+            let kvh = h / kv_per_head;
+            let kv_head_off = kvh * head_dim;
+            let (k_slot, v_slot) = &kv_slots[kvh];
+            let qo = h * head_dim;
+            let mut q = vec![0.0f32; head_dim];
+            for (i, qv) in q.iter_mut().enumerate() {
+                let row = (qo + i) * cols * 2;
+                *qv = dot_bf16(&normed, &qkv_w[row..row + cols * 2], cols);
+            }
+            // Rope this query head in place (rotate-half, table-driven).
+            for j in 0..head_dim / 2 {
+                let (c, sn) = (cos[j], sin[j]);
+                let (a, b) = (q[j], q[j + head_dim / 2]);
+                q[j] = a * c - b * sn;
+                q[j + head_dim / 2] = b * c + a * sn;
+            }
+            // Attend over rows 0..=position: history from the cache, the current row
+            // (just appended) from this task's own slot.
+            let mut scores = vec![0.0f32; len_hist + 1];
+            let mut maxs = f32::NEG_INFINITY;
+            for (j, score) in scores.iter_mut().enumerate().take(len_hist) {
+                let ko = j * stride + kv_head_off;
+                let mut acc = 0.0f32;
+                for i in 0..head_dim {
+                    acc += q[i] * hist_k[ko + i];
+                }
+                *score = acc * scale;
+                maxs = maxs.max(*score);
+            }
+            {
+                let mut acc = 0.0f32;
+                for i in 0..head_dim {
+                    acc += q[i] * k_slot[i];
+                }
+                let cur = acc * scale;
+                scores[len_hist] = cur;
+                maxs = maxs.max(cur);
+            }
+            let mut sum = 0.0f32;
+            for score in scores.iter_mut() {
+                *score = (*score - maxs).exp();
+                sum += *score;
+            }
+            let inv = 1.0 / sum;
             for i in 0..head_dim {
-                acc += q[i] * hist_k[ko + i];
+                let mut acc = 0.0f32;
+                for (j, score) in scores.iter().enumerate() {
+                    let vv = if j < len_hist {
+                        &hist_v[j * stride + kv_head_off + i]
+                    } else {
+                        &v_slot[i]
+                    };
+                    acc += score * vv;
+                }
+                out[i] = acc * inv;
             }
-            *score = acc * scale;
-            maxs = maxs.max(*score);
-        }
-        {
-            let mut acc = 0.0f32;
-            for i in 0..head_dim {
-                acc += q[i] * k_slot[i];
-            }
-            let cur = acc * scale;
-            scores[len_hist] = cur;
-            maxs = maxs.max(cur);
-        }
-        let mut sum = 0.0f32;
-        for score in scores.iter_mut() {
-            *score = (*score - maxs).exp();
-            sum += *score;
-        }
-        let inv = 1.0 / sum;
-        for i in 0..head_dim {
-            let mut acc = 0.0f32;
-            for (j, score) in scores.iter().enumerate() {
-                let vv = if j < len_hist { &hist_v[j * stride + kv_head_off + i] } else { &v_slot[i] };
-                acc += score * vv;
-            }
-            out[i] = acc * inv;
-        }
-    });
+        });
 }
 
 /// Rotary embedding from a cos/sin table, in place.
-pub fn rope_tabled(x: &mut [f32], cos: &[f32], sin: &[f32], frames: usize, heads: usize, head_dim: usize) {
+pub fn rope_tabled(
+    x: &mut [f32],
+    cos: &[f32],
+    sin: &[f32],
+    frames: usize,
+    heads: usize,
+    head_dim: usize,
+) {
     let half = head_dim / 2;
     let stride = heads * head_dim;
     let body = |(t, row): (usize, &mut [f32])| {
@@ -804,23 +993,36 @@ pub fn rope_tabled(x: &mut [f32], cos: &[f32], sin: &[f32], frames: usize, heads
         }
     };
     if wide_enough(x.len()) {
-        x.par_chunks_mut(stride).enumerate().take(frames).for_each(body);
+        x.par_chunks_mut(stride)
+            .enumerate()
+            .take(frames)
+            .for_each(body);
     } else {
         x.chunks_mut(stride).enumerate().take(frames).for_each(body);
     }
 }
 
 /// Grouped-query KV repeat.
-pub fn repeat_kv(x: &[f32], y: &mut [f32], frames: usize, kv_heads: usize, heads: usize, head_dim: usize) {
+pub fn repeat_kv(
+    x: &[f32],
+    y: &mut [f32],
+    frames: usize,
+    kv_heads: usize,
+    heads: usize,
+    head_dim: usize,
+) {
     let rep = heads / kv_heads;
     let src_stride = kv_heads * head_dim;
     let dst_stride = heads * head_dim;
-    y.par_chunks_mut(dst_stride).enumerate().take(frames).for_each(|(t, row)| {
-        for h in 0..heads {
-            let src = &x[t * src_stride + (h / rep) * head_dim..][..head_dim];
-            row[h * head_dim..(h + 1) * head_dim].copy_from_slice(src);
-        }
-    });
+    y.par_chunks_mut(dst_stride)
+        .enumerate()
+        .take(frames)
+        .for_each(|(t, row)| {
+            for h in 0..heads {
+                let src = &x[t * src_stride + (h / rep) * head_dim..][..head_dim];
+                row[h * head_dim..(h + 1) * head_dim].copy_from_slice(src);
+            }
+        });
 }
 
 /// ELU (alpha 1), in place.
@@ -851,8 +1053,14 @@ unsafe fn dot_avx2(a: &[f32], b: &[f32], k: usize) -> f32 {
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-unsafe fn conv_block_avx2(window: &[f32], w: &[f32], acc: &mut [f32], tn: usize, ks: usize,
-                          dilation: usize) {
+unsafe fn conv_block_avx2(
+    window: &[f32],
+    w: &[f32],
+    acc: &mut [f32],
+    tn: usize,
+    ks: usize,
+    dilation: usize,
+) {
     for t in 0..tn {
         for k in 0..ks {
             acc[t] += window[t + k * dilation] * w[k];
@@ -861,8 +1069,14 @@ unsafe fn conv_block_avx2(window: &[f32], w: &[f32], acc: &mut [f32], tn: usize,
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-unsafe fn conv_block4_avx2(window: &[f32], w: &[&[f32]; 4], acc: &mut [f32], tn: usize,
-                           ks: usize, dilation: usize) {
+unsafe fn conv_block4_avx2(
+    window: &[f32],
+    w: &[&[f32]; 4],
+    acc: &mut [f32],
+    tn: usize,
+    ks: usize,
+    dilation: usize,
+) {
     for (r, row) in w.iter().enumerate() {
         for t in 0..tn {
             for k in 0..ks {
@@ -875,9 +1089,21 @@ unsafe fn conv_block4_avx2(window: &[f32], w: &[&[f32]; 4], acc: &mut [f32], tn:
 /// One timestep of [`conv1d_channels_last`], eight output channels per FMA.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 #[allow(clippy::too_many_arguments)]
-unsafe fn conv_row_avx2(x: &[f32], w: &[f32], bias: &[f32], row: &mut [f32],
-                        cin: usize, cout: usize, blocks: usize, ks: usize, dilation: usize,
-                        stride: usize, pad: usize, t_in: usize, t: usize) {
+unsafe fn conv_row_avx2(
+    x: &[f32],
+    w: &[f32],
+    bias: &[f32],
+    row: &mut [f32],
+    cin: usize,
+    cout: usize,
+    blocks: usize,
+    ks: usize,
+    dilation: usize,
+    stride: usize,
+    pad: usize,
+    t_in: usize,
+    t: usize,
+) {
     for block in 0..blocks {
         let co = block * 8;
         let mut acc = [0.0f32; 8];
@@ -903,9 +1129,18 @@ unsafe fn conv_row_avx2(x: &[f32], w: &[f32], bias: &[f32], row: &mut [f32],
 
 /// One output timestep of [`conv_transpose1d_channels_last`], eight channels per FMA.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-unsafe fn transpose_row_avx2(x: &[f32], w: &[f32], bias: &[f32], row: &mut [f32],
-                             cin: usize, cout: usize, ks: usize, stride: usize, t_in: usize,
-                             j: usize) {
+unsafe fn transpose_row_avx2(
+    x: &[f32],
+    w: &[f32],
+    bias: &[f32],
+    row: &mut [f32],
+    cin: usize,
+    cout: usize,
+    ks: usize,
+    stride: usize,
+    t_in: usize,
+    j: usize,
+) {
     let _ = t_in;
     let q = j / stride;
     let r = j % stride;
@@ -972,7 +1207,8 @@ fn avx2_available() -> bool {
         }
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         {
-            std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
         {
@@ -989,8 +1225,14 @@ fn avx2_available() -> bool {
 /// accumulator and ran at a third of this rate.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn conv_block_avx2(window: &[f32], w: &[f32], acc: &mut [f32], tn: usize, ks: usize,
-                          dilation: usize) {
+unsafe fn conv_block_avx2(
+    window: &[f32],
+    w: &[f32],
+    acc: &mut [f32],
+    tn: usize,
+    ks: usize,
+    dilation: usize,
+) {
     use std::arch::x86_64::*;
     let acc_ptr = acc.as_mut_ptr();
     let win_ptr = window.as_ptr();
@@ -1019,8 +1261,14 @@ unsafe fn conv_block_avx2(window: &[f32], w: &[f32], acc: &mut [f32], tn: usize,
 /// Four-row stride-1 conv block: one window vector load feeds four FMAs.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn conv_block4_avx2(window: &[f32], w: &[&[f32]; 4], acc: &mut [f32], tn: usize,
-                           ks: usize, dilation: usize) {
+unsafe fn conv_block4_avx2(
+    window: &[f32],
+    w: &[&[f32]; 4],
+    acc: &mut [f32],
+    tn: usize,
+    ks: usize,
+    dilation: usize,
+) {
     use std::arch::x86_64::*;
     let win = window.as_ptr();
     let acc_ptr = acc.as_mut_ptr();
@@ -1070,8 +1318,16 @@ unsafe fn conv_block4_avx2(window: &[f32], w: &[&[f32]; 4], acc: &mut [f32], tn:
 /// `x` is a single row (`cols` values); `w` is `[rows, cols]` (several projections
 /// can be concatenated into one weight matrix).
 #[allow(clippy::too_many_arguments)]
-pub fn rms_norm_gemv(x: &[f32], norm_w: &[f32], w: &[f32], bias: Option<&[f32]>, y: &mut [f32],
-                     cols: usize, rows: usize, eps: f32) {
+pub fn rms_norm_gemv(
+    x: &[f32],
+    norm_w: &[f32],
+    w: &[f32],
+    bias: Option<&[f32]>,
+    y: &mut [f32],
+    cols: usize,
+    rows: usize,
+    eps: f32,
+) {
     debug_assert_eq!(x.len(), cols);
     debug_assert_eq!(y.len(), rows);
     // Norm preamble: 512 elements, cheaper serial than a fork.
@@ -1094,7 +1350,10 @@ pub fn rms_norm_gemv(x: &[f32], norm_w: &[f32], w: &[f32], bias: Option<&[f32]>,
         }
         acc + bias.map(|b| b[r]).unwrap_or(0.0)
     };
-    y.par_iter_mut().enumerate().with_min_len(16).for_each(|(r, slot)| *slot = dot(r));
+    y.par_iter_mut()
+        .enumerate()
+        .with_min_len(16)
+        .for_each(|(r, slot)| *slot = dot(r));
 }
 
 /// `y = W @ x + residual`: projection and residual add in one pass.
@@ -1111,12 +1370,22 @@ pub fn gemv_add(x: &[f32], w: &[f32], residual: &[f32], y: &mut [f32], k: usize,
         };
         acc + residual[r]
     };
-    y.par_iter_mut().enumerate().with_min_len(16).for_each(|(r, slot)| *slot = dot(r));
+    y.par_iter_mut()
+        .enumerate()
+        .with_min_len(16)
+        .for_each(|(r, slot)| *slot = dot(r));
 }
 
 /// `y = W @ (silu(gate) * up)`: the SwiGLU activation and the down projection fused.
-pub fn silu_gemv(gate: &[f32], up: &[f32], w: &[f32], residual: &[f32], y: &mut [f32],
-                 inter: usize, n: usize) {
+pub fn silu_gemv(
+    gate: &[f32],
+    up: &[f32],
+    w: &[f32],
+    residual: &[f32],
+    y: &mut [f32],
+    inter: usize,
+    n: usize,
+) {
     debug_assert_eq!(y.len(), n);
     let mut act = vec![0.0f32; inter];
     for i in 0..inter {
@@ -1133,10 +1402,11 @@ pub fn silu_gemv(gate: &[f32], up: &[f32], w: &[f32], residual: &[f32], y: &mut 
         };
         acc + residual[r]
     };
-    y.par_iter_mut().enumerate().with_min_len(16).for_each(|(r, slot)| *slot = dot(r));
+    y.par_iter_mut()
+        .enumerate()
+        .with_min_len(16)
+        .for_each(|(r, slot)| *slot = dot(r));
 }
-
-
 
 // ---------------------------------------------------------------------------
 // Channels-last convolution (the general design, not a per-layer patch)
@@ -1158,13 +1428,16 @@ pub fn pack_conv_weights(w: &[f32], cout: usize, cin: usize, ks: usize) -> Vec<f
     // One task per destination row: the decoder's block-1 convolutions alone pack
     // 4.1 M weights, and serial this pass cost ~50 ms per weight on the way to the
     // card (it showed up as "setup" inside the first convolution of each block).
-    packed.par_chunks_mut(cout).enumerate().for_each(|(row, out)| {
-        let tap = row / cin;
-        let ci = row % cin;
-        for (co, value) in out.iter_mut().enumerate() {
-            *value = w[(co * cin + ci) * ks + tap];
-        }
-    });
+    packed
+        .par_chunks_mut(cout)
+        .enumerate()
+        .for_each(|(row, out)| {
+            let tap = row / cin;
+            let ci = row % cin;
+            for (co, value) in out.iter_mut().enumerate() {
+                *value = w[(co * cin + ci) * ks + tap];
+            }
+        });
     packed
 }
 
@@ -1185,8 +1458,13 @@ pub fn pack_conv_transpose_weights(w: &[f32], cin: usize, cout: usize, ks: usize
 /// Pack `[cin, cout, ks]` ConvTranspose weights into the phased layout
 /// `[(co*stride + q) * taps*cin + tap*cin + ci]` (`taps = ks / stride`) for the
 /// GPU phased kernel: one contiguous row per `(co, q)` pair, tap-major inside.
-pub fn pack_conv_transpose_phased(w: &[f32], cin: usize, cout: usize, ks: usize,
-                                  stride: usize) -> Vec<f32> {
+pub fn pack_conv_transpose_phased(
+    w: &[f32],
+    cin: usize,
+    cout: usize,
+    ks: usize,
+    stride: usize,
+) -> Vec<f32> {
     // Layout: [(tap*cin + ci) * rows_total + (co*stride + q)] - ci-major, so a
     // workgroup's 32 (co,q) slots read one contiguous w2 line per (ci, tap)
     // instead of 32 cache lines (the GPU twin of the CPU co-outer lesson).
@@ -1208,6 +1486,38 @@ pub fn pack_conv_transpose_phased(w: &[f32], cin: usize, cout: usize, ks: usize,
     out
 }
 
+/// Pack `[cin, cout, ks]` ConvTranspose weights for the channels-last decoder.
+///
+/// Rows are `phase * cout + co` instead of `co * stride + phase`, so a
+/// `[t_in, stride*cout]` conv result is bit-for-bit a CL `[t_in*stride, cout]`
+/// tensor: no `PHASED_INTERLEAVE` pass and no transpose anywhere in SEANet.
+/// Taps are reversed for the same reason as [`pack_conv_transpose_phased`].
+pub fn pack_conv_transpose_phased_cl(
+    w: &[f32],
+    cin: usize,
+    cout: usize,
+    ks: usize,
+    stride: usize,
+) -> Vec<f32> {
+    let taps = ks / stride;
+    let rows = cout * stride;
+    let mut out = vec![0.0f32; rows * taps * cin];
+    // Same ci-major layout as `pack_conv_transpose_phased`, but the output-row
+    // index is `phase * cout + co` instead of `co * stride + phase`. The conv
+    // result `[t_in, rows]` is then bit-for-bit CL `[t_in*stride, cout]`.
+    out.par_chunks_mut(rows).enumerate().for_each(|(row, dst)| {
+        let tap = taps - 1 - row / cin;
+        let ci = row % cin;
+        for phase in 0..stride {
+            for co in 0..cout {
+                let src = (ci * cout + co) * ks + tap * stride + phase;
+                dst[phase * cout + co] = w[src];
+            }
+        }
+    });
+    out
+}
+
 /// Channels-last causal conv1d.
 ///
 /// `x` is `[t_in, cin]`, `y` is `[t_out, cout]`, `w` is the packed weight matrix
@@ -1216,20 +1526,38 @@ pub fn pack_conv_transpose_phased(w: &[f32], cin: usize, cout: usize, ks: usize,
 /// scalar, the next eight weights are one contiguous vector load, and the
 /// accumulator stays in a register for the whole reduction.
 #[allow(clippy::too_many_arguments)]
-pub fn conv1d_channels_last(x: &[f32], w: &[f32], bias: &[f32], y: &mut [f32],
-                            cin: usize, cout: usize, ks: usize, dilation: usize, stride: usize,
-                            pad: usize, t_in: usize, t_out: usize) {
+pub fn conv1d_channels_last(
+    x: &[f32],
+    w: &[f32],
+    bias: &[f32],
+    y: &mut [f32],
+    cin: usize,
+    cout: usize,
+    ks: usize,
+    dilation: usize,
+    stride: usize,
+    pad: usize,
+    t_in: usize,
+    t_out: usize,
+) {
     debug_assert_eq!(w.len(), ks * cin * cout);
     debug_assert_eq!(y.len(), t_out * cout);
     let blocks = cout / 8;
     let vectorised = avx2_available() && cout.is_multiple_of(8);
     if vectorised {
         // One task per timestep; inside, the eight-channel blocks are independent.
-        y.par_chunks_mut(cout).enumerate().take(t_out).for_each(|(t, row)| {
-            // SAFETY: guarded by `avx2_available()`; `row` is `cout` floats and the
-            // weight matrix is fully bounds-checked by construction.
-            unsafe { conv_row_avx2(x, w, bias, row, cin, cout, blocks, ks, dilation, stride, pad, t_in, t) };
-        });
+        y.par_chunks_mut(cout)
+            .enumerate()
+            .take(t_out)
+            .for_each(|(t, row)| {
+                // SAFETY: guarded by `avx2_available()`; `row` is `cout` floats and the
+                // weight matrix is fully bounds-checked by construction.
+                unsafe {
+                    conv_row_avx2(
+                        x, w, bias, row, cin, cout, blocks, ks, dilation, stride, pad, t_in, t,
+                    )
+                };
+            });
         return;
     }
     for (t, row) in y.chunks_mut(cout).enumerate().take(t_out) {
@@ -1255,9 +1583,21 @@ pub fn conv1d_channels_last(x: &[f32], w: &[f32], bias: &[f32], y: &mut [f32],
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn conv_row_avx2(x: &[f32], w: &[f32], bias: &[f32], row: &mut [f32],
-                        cin: usize, cout: usize, blocks: usize, ks: usize, dilation: usize,
-                        stride: usize, pad: usize, t_in: usize, t: usize) {
+unsafe fn conv_row_avx2(
+    x: &[f32],
+    w: &[f32],
+    bias: &[f32],
+    row: &mut [f32],
+    cin: usize,
+    cout: usize,
+    blocks: usize,
+    ks: usize,
+    dilation: usize,
+    stride: usize,
+    pad: usize,
+    t_in: usize,
+    t: usize,
+) {
     use std::arch::x86_64::*;
     for block in 0..blocks {
         let co = block * 8;
@@ -1309,16 +1649,28 @@ pub fn snake_beta_channels_last(x: &mut [f32], alpha: &[f32], beta: &[f32], chan
 /// One thread owns one output timestep and eight channels, so the reduction is the
 /// same broadcast-plus-vector-FMA chain the forward conv uses.
 #[allow(clippy::too_many_arguments)]
-pub fn conv_transpose1d_channels_last(x: &[f32], w: &[f32], bias: &[f32], y: &mut [f32],
-                                      cin: usize, cout: usize, ks: usize, stride: usize, t_in: usize) {
+pub fn conv_transpose1d_channels_last(
+    x: &[f32],
+    w: &[f32],
+    bias: &[f32],
+    y: &mut [f32],
+    cin: usize,
+    cout: usize,
+    ks: usize,
+    stride: usize,
+    t_in: usize,
+) {
     debug_assert_eq!(w.len(), ks * cin * cout);
     let t_out = t_in * stride;
     debug_assert_eq!(y.len(), t_out * cout);
     if avx2_available() && cout.is_multiple_of(8) {
-        y.par_chunks_mut(cout).enumerate().take(t_out).for_each(|(j, row)| {
-            // SAFETY: guarded by `avx2_available()`.
-            unsafe { transpose_row_avx2(x, w, bias, row, cin, cout, ks, stride, t_in, j) };
-        });
+        y.par_chunks_mut(cout)
+            .enumerate()
+            .take(t_out)
+            .for_each(|(j, row)| {
+                // SAFETY: guarded by `avx2_available()`.
+                unsafe { transpose_row_avx2(x, w, bias, row, cin, cout, ks, stride, t_in, j) };
+            });
         return;
     }
     for (j, row) in y.chunks_mut(cout).enumerate().take(t_out) {
@@ -1348,9 +1700,18 @@ pub fn conv_transpose1d_channels_last(x: &[f32], w: &[f32], bias: &[f32], y: &mu
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn transpose_row_avx2(x: &[f32], w: &[f32], bias: &[f32], row: &mut [f32],
-                             cin: usize, cout: usize, ks: usize, stride: usize, t_in: usize,
-                             j: usize) {
+unsafe fn transpose_row_avx2(
+    x: &[f32],
+    w: &[f32],
+    bias: &[f32],
+    row: &mut [f32],
+    cin: usize,
+    cout: usize,
+    ks: usize,
+    stride: usize,
+    t_in: usize,
+    j: usize,
+) {
     use std::arch::x86_64::*;
     let q = j / stride;
     let r = j % stride;
@@ -1432,7 +1793,8 @@ unsafe fn dot_bf16_avx2(x: &[f32], bytes: &[u8], k: usize) -> f32 {
     _mm256_storeu_ps(lanes.as_mut_ptr(), acc);
     let mut sum: f32 = lanes.iter().sum();
     while i < k {
-        let bits = u16::from_le_bytes([*bytes.get_unchecked(i * 2), *bytes.get_unchecked(i * 2 + 1)]);
+        let bits =
+            u16::from_le_bytes([*bytes.get_unchecked(i * 2), *bytes.get_unchecked(i * 2 + 1)]);
         sum += *x.get_unchecked(i) * f32::from_bits((bits as u32) << 16);
         i += 1;
     }
@@ -1457,8 +1819,16 @@ fn dot_bf16_scalar(x: &[f32], bytes: &[u8], k: usize) -> f32 {
 
 /// bf16 twin of [`rms_norm_gemv`]: norm, then project from bf16 weights.
 #[allow(clippy::too_many_arguments)]
-pub fn rms_norm_gemv_bf16(x: &[f32], norm_w: &[f32], w: &[u8], bias: Option<&[f32]>, y: &mut [f32],
-                          cols: usize, _rows: usize, eps: f32) {
+pub fn rms_norm_gemv_bf16(
+    x: &[f32],
+    norm_w: &[f32],
+    w: &[u8],
+    bias: Option<&[f32]>,
+    y: &mut [f32],
+    cols: usize,
+    _rows: usize,
+    eps: f32,
+) {
     let mut normed = vec![0.0f32; cols];
     let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / cols as f32;
     let inv = 1.0 / (mean_sq + eps).sqrt();
@@ -1469,7 +1839,10 @@ pub fn rms_norm_gemv_bf16(x: &[f32], norm_w: &[f32], w: &[u8], bias: Option<&[f3
         let row = &w[r * cols * 2..(r + 1) * cols * 2];
         dot_bf16(&normed, row, cols) + bias.map(|b| b[r]).unwrap_or(0.0)
     };
-    y.par_iter_mut().enumerate().with_min_len(16).for_each(|(r, slot)| *slot = dot(r));
+    y.par_iter_mut()
+        .enumerate()
+        .with_min_len(16)
+        .for_each(|(r, slot)| *slot = dot(r));
 }
 
 /// bf16 twin of [`gemv_add`].
@@ -1478,12 +1851,22 @@ pub fn gemv_add_bf16(x: &[f32], w: &[u8], residual: &[f32], y: &mut [f32], k: us
         let row = &w[r * k * 2..(r + 1) * k * 2];
         dot_bf16(x, row, k) + residual[r]
     };
-    y.par_iter_mut().enumerate().with_min_len(16).for_each(|(r, slot)| *slot = dot(r));
+    y.par_iter_mut()
+        .enumerate()
+        .with_min_len(16)
+        .for_each(|(r, slot)| *slot = dot(r));
 }
 
 /// bf16 twin of [`silu_gemv`].
-pub fn silu_gemv_bf16(gate: &[f32], up: &[f32], w: &[u8], residual: &[f32], y: &mut [f32],
-                      inter: usize, _n: usize) {
+pub fn silu_gemv_bf16(
+    gate: &[f32],
+    up: &[f32],
+    w: &[u8],
+    residual: &[f32],
+    y: &mut [f32],
+    inter: usize,
+    _n: usize,
+) {
     let mut act = vec![0.0f32; inter];
     for i in 0..inter {
         let g = gate[i];
@@ -1493,7 +1876,10 @@ pub fn silu_gemv_bf16(gate: &[f32], up: &[f32], w: &[u8], residual: &[f32], y: &
         let row = &w[r * inter * 2..(r + 1) * inter * 2];
         dot_bf16(&act, row, inter) + residual[r]
     };
-    y.par_iter_mut().enumerate().with_min_len(16).for_each(|(r, slot)| *slot = dot(r));
+    y.par_iter_mut()
+        .enumerate()
+        .with_min_len(16)
+        .for_each(|(r, slot)| *slot = dot(r));
 }
 
 /// SnakeBeta fused into the conv input, optional residual fused into the output.
@@ -1504,10 +1890,25 @@ pub fn silu_gemv_bf16(gate: &[f32], up: &[f32], w: &[u8], residual: &[f32], y: &
 /// time block and writing the residual sum in the same pass halves that: the snake
 /// no longer needs its own read+write, and the add does not either.
 #[allow(clippy::too_many_arguments)]
-pub fn snake_conv1d(x: &[f32], alpha: &[f32], beta: &[f32], w: &[f32], bias: &[f32],
-                    residual: Option<&[f32]>, y: &mut [f32],
-                    (cin, cout, ks, dilation, stride, pad, t_in, t_out):
-                        (usize, usize, usize, usize, usize, usize, usize, usize)) {
+pub fn snake_conv1d(
+    x: &[f32],
+    alpha: &[f32],
+    beta: &[f32],
+    w: &[f32],
+    bias: &[f32],
+    residual: Option<&[f32]>,
+    y: &mut [f32],
+    (cin, cout, ks, dilation, stride, pad, t_in, t_out): (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ),
+) {
     // A/B'd via examples/seanet_probe in one process, both production shapes:
     // 128 samples per block made the per-block window staging and rayon forks
     // ~45% of the kernel at block 4 (92 vs 52 ms) and block 1 is fastest here
@@ -1542,70 +1943,84 @@ pub fn snake_conv1d(x: &[f32], alpha: &[f32], beta: &[f32], w: &[f32], bias: &[f
         let vectorised = stride == 1 && avx2_available();
         const CO: usize = 4;
         if vectorised && cout % CO == 0 {
-            y.par_chunks_mut(t_out * CO).enumerate().for_each(|(block, out_block)| {
-                let co0 = block * CO;
-                let mut acc = vec![0.0f32; CO * tn];
-                for ci in 0..cin {
-                    let base = ci * len;
-                    let rows: [&[f32]; CO] = std::array::from_fn(|r| {
-                        let s = (co0 + r) * cin * ks + ci * ks;
-                        &w[s..s + ks]
-                    });
-                    // SAFETY: guarded by `avx2_available()`.
-                    unsafe { conv_block4_avx2(&window[base..base + len], &rows, &mut acc, tn, ks, dilation) };
-                }
-                for r in 0..CO {
-                    let lane = &acc[r * tn..(r + 1) * tn];
-                    let co = co0 + r;
-                    let dst = &mut out_block[r * t_out + t0..r * t_out + t0 + tn];
-                    match residual {
-                        Some(res) => {
-                            for (q, slot) in dst.iter_mut().enumerate() {
-                                *slot = lane[q] + bias[co] + res[co * t_out + t0 + q];
+            y.par_chunks_mut(t_out * CO)
+                .enumerate()
+                .for_each(|(block, out_block)| {
+                    let co0 = block * CO;
+                    let mut acc = vec![0.0f32; CO * tn];
+                    for ci in 0..cin {
+                        let base = ci * len;
+                        let rows: [&[f32]; CO] = std::array::from_fn(|r| {
+                            let s = (co0 + r) * cin * ks + ci * ks;
+                            &w[s..s + ks]
+                        });
+                        // SAFETY: guarded by `avx2_available()`.
+                        unsafe {
+                            conv_block4_avx2(
+                                &window[base..base + len],
+                                &rows,
+                                &mut acc,
+                                tn,
+                                ks,
+                                dilation,
+                            )
+                        };
+                    }
+                    for r in 0..CO {
+                        let lane = &acc[r * tn..(r + 1) * tn];
+                        let co = co0 + r;
+                        let dst = &mut out_block[r * t_out + t0..r * t_out + t0 + tn];
+                        match residual {
+                            Some(res) => {
+                                for (q, slot) in dst.iter_mut().enumerate() {
+                                    *slot = lane[q] + bias[co] + res[co * t_out + t0 + q];
+                                }
                             }
-                        }
-                        None => {
-                            for (q, slot) in dst.iter_mut().enumerate() {
-                                *slot = lane[q] + bias[co];
+                            None => {
+                                for (q, slot) in dst.iter_mut().enumerate() {
+                                    *slot = lane[q] + bias[co];
+                                }
                             }
                         }
                     }
-                }
-            });
+                });
             continue;
         }
         // Scalar fallback (strided, unaligned channel counts, or no AVX2). It must
         // still parallelise over output channels: forgetting that made the
         // non-AVX2 path 45x slower than the vector one, not "a bit slower".
-        y.par_chunks_mut(t_out).enumerate().take(cout).for_each(|(co, out)| {
-            let window = &window;
-            let wrow = &w[co * cin * ks..(co + 1) * cin * ks];
-            // Tap-outer, time-inner with paired slices: the same shape that lets
-            // `conv1d`'s fallback vectorise on any target.
-            let mut acc = vec![0.0f32; tn];
-            for ci in 0..cin {
-                let base = ci * len;
-                let wr = &wrow[ci * ks..(ci + 1) * ks];
-                for (k, wv) in wr.iter().enumerate() {
-                    let off = base + k * dilation;
-                    if stride == 1 {
-                        let src = &window[off..off + tn];
-                        for (slot, value) in acc.iter_mut().zip(src) {
-                            *slot += value * wv;
-                        }
-                    } else {
-                        let src = &window[off..off + (tn - 1) * stride + 1];
-                        for (slot, value) in acc.iter_mut().zip(src.chunks(stride)) {
-                            *slot += value[0] * wv;
+        y.par_chunks_mut(t_out)
+            .enumerate()
+            .take(cout)
+            .for_each(|(co, out)| {
+                let window = &window;
+                let wrow = &w[co * cin * ks..(co + 1) * cin * ks];
+                // Tap-outer, time-inner with paired slices: the same shape that lets
+                // `conv1d`'s fallback vectorise on any target.
+                let mut acc = vec![0.0f32; tn];
+                for ci in 0..cin {
+                    let base = ci * len;
+                    let wr = &wrow[ci * ks..(ci + 1) * ks];
+                    for (k, wv) in wr.iter().enumerate() {
+                        let off = base + k * dilation;
+                        if stride == 1 {
+                            let src = &window[off..off + tn];
+                            for (slot, value) in acc.iter_mut().zip(src) {
+                                *slot += value * wv;
+                            }
+                        } else {
+                            let src = &window[off..off + (tn - 1) * stride + 1];
+                            for (slot, value) in acc.iter_mut().zip(src.chunks(stride)) {
+                                *slot += value[0] * wv;
+                            }
                         }
                     }
                 }
-            }
-            for (q, slot) in out[t0..t0 + tn].iter_mut().enumerate() {
-                *slot = acc[q] + bias[co]
-                    + residual.map(|r| r[co * t_out + t0 + q]).unwrap_or(0.0);
-            }
-        });
+                for (q, slot) in out[t0..t0 + tn].iter_mut().enumerate() {
+                    *slot =
+                        acc[q] + bias[co] + residual.map(|r| r[co * t_out + t0 + q]).unwrap_or(0.0);
+                }
+            });
     }
 }
 

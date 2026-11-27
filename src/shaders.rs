@@ -108,6 +108,277 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// `y[m,n] = x[m,k] · w[n,k]^T + bias[n]` — 64x64 register-blocked GEMM.
+///
+/// One workgroup computes a 64x64 output tile with a 16-deep K step and a
+/// 4x4 accumulator register tile per thread. Shared tiles are padded to 65
+/// floats per row to avoid bank conflicts; 8,320 B stays under WebGPU's 16 KiB
+/// downlevel limit. Every load/store is bounds-checked so odd shapes work.
+pub const GEMM_64X64_F32: &str = r#"
+// 0=m 1=n 2=k 3=has_bias
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> w: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 4>;
+
+const BM: u32 = 64u;
+const BN: u32 = 64u;
+const BK: u32 = 16u;
+// Padded shared tiles (16 * 65 floats each, 4,160 B) keep consecutive-K reads
+// conflict-free. Every lane's store is followed by a full barrier; no lane
+// reads a tile until all 256 stores have retired.
+var<workgroup> as_tile: array<f32, 16 * 65>;
+var<workgroup> bs_tile: array<f32, 16 * 65>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(local_invocation_index) li: u32) {
+    let row0 = wid.x * BM;
+    let col0 = wid.y * BN;
+    let trow = li / 16u;
+    let tcol = li % 16u;
+    var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
+    var a4 = 0.0; var a5 = 0.0; var a6 = 0.0; var a7 = 0.0;
+    var a8 = 0.0; var a9 = 0.0; var a10 = 0.0; var a11 = 0.0;
+    var a12 = 0.0; var a13 = 0.0; var a14 = 0.0; var a15 = 0.0;
+
+    var kbase = 0u;
+    loop {
+        if (kbase >= p[2]) { break; }
+        let load_row = li / 4u;  // 0..63: one A/B row per four lanes
+        let load_k4 = li % 4u;   // 0..3: four vec4 (16 floats) per staged row
+        let mrow = row0 + load_row;
+        let ncol = col0 + load_row;
+        let k4 = p[2] / 4u;
+        let k4base = kbase / 4u;
+        var av = vec4<f32>(0.0);
+        var bv = vec4<f32>(0.0);
+        if (mrow < p[0] && k4base + load_k4 < k4) {
+            av = x[mrow * k4 + k4base + load_k4];
+        }
+        if (ncol < p[1] && k4base + load_k4 < k4) {
+            bv = w[ncol * k4 + k4base + load_k4];
+        }
+        let slot0 = (load_k4 * 4u) * 65u + load_row;
+        as_tile[slot0] = av.x;
+        bs_tile[slot0] = bv.x;
+        as_tile[slot0 + 65u] = av.y;
+        bs_tile[slot0 + 65u] = bv.y;
+        as_tile[slot0 + 130u] = av.z;
+        bs_tile[slot0 + 130u] = bv.z;
+        as_tile[slot0 + 195u] = av.w;
+        bs_tile[slot0 + 195u] = bv.w;
+        workgroupBarrier();
+        for (var kk = 0u; kk < BK; kk = kk + 1u) {
+            if (kbase + kk >= p[2]) { break; }
+            let av0 = as_tile[kk * 65u + trow];
+            let av1 = as_tile[kk * 65u + trow + 16u];
+            let av2 = as_tile[kk * 65u + trow + 32u];
+            let av3 = as_tile[kk * 65u + trow + 48u];
+            let bv0 = bs_tile[kk * 65u + tcol];
+            let bv1 = bs_tile[kk * 65u + tcol + 16u];
+            let bv2 = bs_tile[kk * 65u + tcol + 32u];
+            let bv3 = bs_tile[kk * 65u + tcol + 48u];
+            a0 = fma(av0, bv0, a0); a1 = fma(av0, bv1, a1); a2 = fma(av0, bv2, a2); a3 = fma(av0, bv3, a3);
+            a4 = fma(av1, bv0, a4); a5 = fma(av1, bv1, a5); a6 = fma(av1, bv2, a6); a7 = fma(av1, bv3, a7);
+            a8 = fma(av2, bv0, a8); a9 = fma(av2, bv1, a9); a10 = fma(av2, bv2, a10); a11 = fma(av2, bv3, a11);
+            a12 = fma(av3, bv0, a12); a13 = fma(av3, bv1, a13); a14 = fma(av3, bv2, a14); a15 = fma(av3, bv3, a15);
+        }
+        workgroupBarrier();
+        kbase = kbase + BK;
+    }
+    var bias0 = 0.0;
+    var bias1 = 0.0;
+    var bias2 = 0.0;
+    var bias3 = 0.0;
+    if (p[3] == 1u && col0 + tcol < p[1]) { bias0 = b[col0 + tcol]; }
+    if (p[3] == 1u && col0 + tcol + 16u < p[1]) { bias1 = b[col0 + tcol + 16u]; }
+    if (p[3] == 1u && col0 + tcol + 32u < p[1]) { bias2 = b[col0 + tcol + 32u]; }
+    if (p[3] == 1u && col0 + tcol + 48u < p[1]) { bias3 = b[col0 + tcol + 48u]; }
+    if (row0 + trow < p[0] && col0 + tcol < p[1]) { y[(row0 + trow) * p[1] + col0 + tcol] = a0 + bias0; }
+    if (row0 + trow < p[0] && col0 + tcol + 16u < p[1]) { y[(row0 + trow) * p[1] + col0 + tcol + 16u] = a1 + bias1; }
+    if (row0 + trow < p[0] && col0 + tcol + 32u < p[1]) { y[(row0 + trow) * p[1] + col0 + tcol + 32u] = a2 + bias2; }
+    if (row0 + trow < p[0] && col0 + tcol + 48u < p[1]) { y[(row0 + trow) * p[1] + col0 + tcol + 48u] = a3 + bias3; }
+    if (row0 + trow + 16u < p[0] && col0 + tcol < p[1]) { y[(row0 + trow + 16u) * p[1] + col0 + tcol] = a4 + bias0; }
+    if (row0 + trow + 16u < p[0] && col0 + tcol + 16u < p[1]) { y[(row0 + trow + 16u) * p[1] + col0 + tcol + 16u] = a5 + bias1; }
+    if (row0 + trow + 16u < p[0] && col0 + tcol + 32u < p[1]) { y[(row0 + trow + 16u) * p[1] + col0 + tcol + 32u] = a6 + bias2; }
+    if (row0 + trow + 16u < p[0] && col0 + tcol + 48u < p[1]) { y[(row0 + trow + 16u) * p[1] + col0 + tcol + 48u] = a7 + bias3; }
+    if (row0 + trow + 32u < p[0] && col0 + tcol < p[1]) { y[(row0 + trow + 32u) * p[1] + col0 + tcol] = a8 + bias0; }
+    if (row0 + trow + 32u < p[0] && col0 + tcol + 16u < p[1]) { y[(row0 + trow + 32u) * p[1] + col0 + tcol + 16u] = a9 + bias1; }
+    if (row0 + trow + 32u < p[0] && col0 + tcol + 32u < p[1]) { y[(row0 + trow + 32u) * p[1] + col0 + tcol + 32u] = a10 + bias2; }
+    if (row0 + trow + 32u < p[0] && col0 + tcol + 48u < p[1]) { y[(row0 + trow + 32u) * p[1] + col0 + tcol + 48u] = a11 + bias3; }
+    if (row0 + trow + 48u < p[0] && col0 + tcol < p[1]) { y[(row0 + trow + 48u) * p[1] + col0 + tcol] = a12 + bias0; }
+    if (row0 + trow + 48u < p[0] && col0 + tcol + 16u < p[1]) { y[(row0 + trow + 48u) * p[1] + col0 + tcol + 16u] = a13 + bias1; }
+    if (row0 + trow + 48u < p[0] && col0 + tcol + 32u < p[1]) { y[(row0 + trow + 48u) * p[1] + col0 + tcol + 32u] = a14 + bias2; }
+    if (row0 + trow + 48u < p[0] && col0 + tcol + 48u < p[1]) { y[(row0 + trow + 48u) * p[1] + col0 + tcol + 48u] = a15 + bias3; }
+}
+"#;
+
+/// FP16-weight counterpart of [`GEMM_64X64_F32`].
+///
+/// Weights are stored as `vec4<f16>` and widened to `vec4<f32>` before every
+/// f32 FMA; activations, bias, accumulators and output stay f32. This halves
+/// weight bandwidth without changing the arithmetic contract.
+pub const GEMM_64X64_F16: &str = r#"
+enable f16;
+// 0=m 1=n 2=k 3=has_bias
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> w: array<vec4<f16>>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 4>;
+
+const BM: u32 = 64u;
+const BN: u32 = 64u;
+const BK: u32 = 16u;
+var<workgroup> as_tile: array<f32, 16 * 65>;
+var<workgroup> bs_tile: array<f32, 16 * 65>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(local_invocation_index) li: u32) {
+    let row0 = wid.x * BM;
+    let col0 = wid.y * BN;
+    let trow = li / 16u;
+    let tcol = li % 16u;
+    var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
+    var a4 = 0.0; var a5 = 0.0; var a6 = 0.0; var a7 = 0.0;
+    var a8 = 0.0; var a9 = 0.0; var a10 = 0.0; var a11 = 0.0;
+    var a12 = 0.0; var a13 = 0.0; var a14 = 0.0; var a15 = 0.0;
+
+    var kbase = 0u;
+    loop {
+        if (kbase >= p[2]) { break; }
+        let load_row = li / 4u;
+        let load_k4 = li % 4u;
+        let mrow = row0 + load_row;
+        let ncol = col0 + load_row;
+        let k4 = p[2] / 4u;
+        let k4base = kbase / 4u;
+        var av = vec4<f32>(0.0);
+        var bv = vec4<f32>(0.0);
+        if (mrow < p[0] && k4base + load_k4 < k4) {
+            av = x[mrow * k4 + k4base + load_k4];
+        }
+        if (ncol < p[1] && k4base + load_k4 < k4) {
+            let bv_f16 = w[ncol * k4 + k4base + load_k4];
+            bv = vec4<f32>(bv_f16);
+        }
+        let slot0 = (load_k4 * 4u) * 65u + load_row;
+        as_tile[slot0] = av.x;
+        bs_tile[slot0] = bv.x;
+        as_tile[slot0 + 65u] = av.y;
+        bs_tile[slot0 + 65u] = bv.y;
+        as_tile[slot0 + 130u] = av.z;
+        bs_tile[slot0 + 130u] = bv.z;
+        as_tile[slot0 + 195u] = av.w;
+        bs_tile[slot0 + 195u] = bv.w;
+        workgroupBarrier();
+        for (var kk = 0u; kk < BK; kk = kk + 1u) {
+            if (kbase + kk >= p[2]) { break; }
+            let av0 = as_tile[kk * 65u + trow];
+            let av1 = as_tile[kk * 65u + trow + 16u];
+            let av2 = as_tile[kk * 65u + trow + 32u];
+            let av3 = as_tile[kk * 65u + trow + 48u];
+            let bv0 = bs_tile[kk * 65u + tcol];
+            let bv1 = bs_tile[kk * 65u + tcol + 16u];
+            let bv2 = bs_tile[kk * 65u + tcol + 32u];
+            let bv3 = bs_tile[kk * 65u + tcol + 48u];
+            a0 = fma(av0, bv0, a0); a1 = fma(av0, bv1, a1); a2 = fma(av0, bv2, a2); a3 = fma(av0, bv3, a3);
+            a4 = fma(av1, bv0, a4); a5 = fma(av1, bv1, a5); a6 = fma(av1, bv2, a6); a7 = fma(av1, bv3, a7);
+            a8 = fma(av2, bv0, a8); a9 = fma(av2, bv1, a9); a10 = fma(av2, bv2, a10); a11 = fma(av2, bv3, a11);
+            a12 = fma(av3, bv0, a12); a13 = fma(av3, bv1, a13); a14 = fma(av3, bv2, a14); a15 = fma(av3, bv3, a15);
+        }
+        workgroupBarrier();
+        kbase = kbase + BK;
+    }
+    var bias0 = 0.0;
+    var bias1 = 0.0;
+    var bias2 = 0.0;
+    var bias3 = 0.0;
+    if (p[3] == 1u && col0 + tcol < p[1]) { bias0 = b[col0 + tcol]; }
+    if (p[3] == 1u && col0 + tcol + 16u < p[1]) { bias1 = b[col0 + tcol + 16u]; }
+    if (p[3] == 1u && col0 + tcol + 32u < p[1]) { bias2 = b[col0 + tcol + 32u]; }
+    if (p[3] == 1u && col0 + tcol + 48u < p[1]) { bias3 = b[col0 + tcol + 48u]; }
+    if (row0 + trow < p[0] && col0 + tcol < p[1]) { y[(row0 + trow) * p[1] + col0 + tcol] = a0 + bias0; }
+    if (row0 + trow < p[0] && col0 + tcol + 16u < p[1]) { y[(row0 + trow) * p[1] + col0 + tcol + 16u] = a1 + bias1; }
+    if (row0 + trow < p[0] && col0 + tcol + 32u < p[1]) { y[(row0 + trow) * p[1] + col0 + tcol + 32u] = a2 + bias2; }
+    if (row0 + trow < p[0] && col0 + tcol + 48u < p[1]) { y[(row0 + trow) * p[1] + col0 + tcol + 48u] = a3 + bias3; }
+    if (row0 + trow + 16u < p[0] && col0 + tcol < p[1]) { y[(row0 + trow + 16u) * p[1] + col0 + tcol] = a4 + bias0; }
+    if (row0 + trow + 16u < p[0] && col0 + tcol + 16u < p[1]) { y[(row0 + trow + 16u) * p[1] + col0 + tcol + 16u] = a5 + bias1; }
+    if (row0 + trow + 16u < p[0] && col0 + tcol + 32u < p[1]) { y[(row0 + trow + 16u) * p[1] + col0 + tcol + 32u] = a6 + bias2; }
+    if (row0 + trow + 16u < p[0] && col0 + tcol + 48u < p[1]) { y[(row0 + trow + 16u) * p[1] + col0 + tcol + 48u] = a7 + bias3; }
+    if (row0 + trow + 32u < p[0] && col0 + tcol < p[1]) { y[(row0 + trow + 32u) * p[1] + col0 + tcol] = a8 + bias0; }
+    if (row0 + trow + 32u < p[0] && col0 + tcol + 16u < p[1]) { y[(row0 + trow + 32u) * p[1] + col0 + tcol + 16u] = a9 + bias1; }
+    if (row0 + trow + 32u < p[0] && col0 + tcol + 32u < p[1]) { y[(row0 + trow + 32u) * p[1] + col0 + tcol + 32u] = a10 + bias2; }
+    if (row0 + trow + 32u < p[0] && col0 + tcol + 48u < p[1]) { y[(row0 + trow + 32u) * p[1] + col0 + tcol + 48u] = a11 + bias3; }
+    if (row0 + trow + 48u < p[0] && col0 + tcol < p[1]) { y[(row0 + trow + 48u) * p[1] + col0 + tcol] = a12 + bias0; }
+    if (row0 + trow + 48u < p[0] && col0 + tcol + 16u < p[1]) { y[(row0 + trow + 48u) * p[1] + col0 + tcol + 16u] = a13 + bias1; }
+    if (row0 + trow + 48u < p[0] && col0 + tcol + 32u < p[1]) { y[(row0 + trow + 48u) * p[1] + col0 + tcol + 32u] = a14 + bias2; }
+    if (row0 + trow + 48u < p[0] && col0 + tcol + 48u < p[1]) { y[(row0 + trow + 48u) * p[1] + col0 + tcol + 48u] = a15 + bias3; }
+}
+"#;
+
+/// Multi-row GEMV (`2 <= m < 16`, `k % 4 == 0`).
+///
+/// One WG owns one output column. Each of the 256 lanes reduces a disjoint
+/// slice of K for *all* m rows, then a small shared reduction produces each
+/// row's result. Weights are loaded from L2 once per K group and reused.
+pub const GEMV_MULTI_F32: &str = r#"
+// 0=m 1=n 2=k 3=has_bias
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> w: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 4>;
+var<workgroup> red: array<f32, 256 * 16>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let col = wid.x;
+    let groups = p[2] / 4u;
+    var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;
+    var acc4 = 0.0; var acc5 = 0.0; var acc6 = 0.0; var acc7 = 0.0;
+    var acc8 = 0.0; var acc9 = 0.0; var acc10 = 0.0; var acc11 = 0.0;
+    var acc12 = 0.0; var acc13 = 0.0; var acc14 = 0.0; var acc15 = 0.0;
+    if (col < p[1]) {
+        var g = li;
+        loop {
+            if (g >= groups) { break; }
+            let wv = w[col * groups + g];
+            if (p[0] > 0u) { let xv = x[g]; acc0 = acc0 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 1u) { let xv = x[groups + g]; acc1 = acc1 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 2u) { let xv = x[2u * groups + g]; acc2 = acc2 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 3u) { let xv = x[3u * groups + g]; acc3 = acc3 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 4u) { let xv = x[4u * groups + g]; acc4 = acc4 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 5u) { let xv = x[5u * groups + g]; acc5 = acc5 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 6u) { let xv = x[6u * groups + g]; acc6 = acc6 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 7u) { let xv = x[7u * groups + g]; acc7 = acc7 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 8u) { let xv = x[8u * groups + g]; acc8 = acc8 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 9u) { let xv = x[9u * groups + g]; acc9 = acc9 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 10u) { let xv = x[10u * groups + g]; acc10 = acc10 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 11u) { let xv = x[11u * groups + g]; acc11 = acc11 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 12u) { let xv = x[12u * groups + g]; acc12 = acc12 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 13u) { let xv = x[13u * groups + g]; acc13 = acc13 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 14u) { let xv = x[14u * groups + g]; acc14 = acc14 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            if (p[0] > 15u) { let xv = x[15u * groups + g]; acc15 = acc15 + xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w; }
+            g = g + 256u;
+        }
+    }
+    let accs = array<f32, 16>(acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+                               acc8, acc9, acc10, acc11, acc12, acc13, acc14, acc15);
+    for (var r = 0u; r < p[0]; r = r + 1u) { red[li * 16u + r] = accs[r]; }
+    workgroupBarrier();
+    if (col < p[1] && li < p[0]) {
+        var sum = 0.0;
+        for (var j = 0u; j < 256u; j = j + 1u) { sum = sum + red[j * 16u + li]; }
+        if (p[3] == 1u) { sum = sum + b[col]; }
+        y[li * p[1] + col] = sum;
+    }
+}
+"#;
+
 /// Causal conv1d in `[channels, time]` layout, one thread per output element.
 ///
 /// `x[ci, t*stride + k*dilation - pad]`, out-of-range taps read 0. This is the
@@ -231,6 +502,64 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
         acc = acc + tables[slot * dim + d] / max(usage[slot], 0.00001);
     }
     out[d * frames + t] = acc;
+}
+"#;
+
+/// One quantiser layer: argmin over `norm2 - 2*dot` plus residual subtraction.
+///
+/// One workgroup per frame; the same 256 lanes reduce the codebook and then
+/// subtract the chosen entry from the frame's residual vector. `dots` comes
+/// from a GEMM in the same f32 order the CPU uses, so a nearest-code tie keeps
+/// the lowest index on both backends.
+pub const RVQ_ARGMIN_SUB_F32: &str = r#"
+// 0=frames 1=dim 2=codebook_size 3=cb_index 4=num_quantizers
+@group(0) @binding(0) var<storage, read> dots: array<f32>;
+@group(0) @binding(1) var<storage, read> norm2: array<f32>;
+@group(0) @binding(2) var<storage, read> table: array<f32>;
+@group(0) @binding(3) var<storage, read_write> residual: array<f32>;
+@group(0) @binding(4) var<storage, read_write> codes: array<u32>;
+@group(0) @binding(5) var<storage, read> p: array<u32, 5>;
+var<workgroup> best_d: array<f32, 256>;
+var<workgroup> best_i: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(local_invocation_index) li: u32) {
+    let frame = wid.x;
+    var local_d = 1.0e30;
+    var local_i = p[2];
+    if (frame < p[0]) {
+        for (var j = li; j < p[2]; j = j + 256u) {
+            let dist = norm2[j] - 2.0 * dots[frame * p[2] + j];
+            if (dist < local_d || (dist == local_d && j < local_i)) {
+                local_d = dist;
+                local_i = j;
+            }
+        }
+    }
+    best_d[li] = local_d;
+    best_i[li] = local_i;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride = stride / 2u) {
+        if (li < stride) {
+            let a = best_d[li];
+            let bb = best_d[li + stride];
+            let ia = best_i[li];
+            let ib = best_i[li + stride];
+            if (bb < a || (bb == a && ib < ia)) {
+                best_d[li] = bb;
+                best_i[li] = ib;
+            }
+        }
+        workgroupBarrier();
+    }
+    if (frame < p[0]) {
+        let best = best_i[0];
+        if (li == 0u) { codes[frame * p[4] + p[3]] = best; }
+        for (var d = li; d < p[1]; d = d + 256u) {
+            residual[frame * p[1] + d] = residual[frame * p[1] + d] - table[best * p[1] + d];
+        }
+    }
 }
 "#;
 
@@ -530,6 +859,278 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }
         out[qbase + lane] = acc * inv_sum;
     }
+}
+"#;
+
+/// Tiled online-softmax causal attention for `head_dim == 64`.
+///
+/// One workgroup owns one `(query, head)` row. The 64 lanes own the 64 key
+/// slots of one 64-key tile; each tile is reduced for max and sum in shared
+/// memory, so workgroup storage is constant instead of the old `scores[2048]`.
+pub const FLASH_ATTENTION_F32: &str = r#"
+// 0=T 1=heads 2=head_dim 3=window 4=kv_heads (0 = expanded layout)
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 5>;
+
+var<workgroup> qs: array<f32, 64>;
+var<workgroup> tile_w: array<f32, 64>;
+var<workgroup> red: array<f32, 64>;
+var<workgroup> red2: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let heads = p[1];
+    let d = p[2];
+    let window = p[3];
+    let kv_heads = p[4];
+    let row = wid.x;
+    let qpos = row / heads;
+    let head = row % heads;
+    let t = lid.x;
+    let start = select(0u, qpos + 1u - window, qpos + 1u > window);
+    let span = qpos + 1u - start;
+    let stride = heads * d;
+    let group = max(heads / max(kv_heads, 1u), 1u);
+    let kv_stride = select(stride, kv_heads * d, kv_heads != 0u);
+    let kv_head = select(head, head / group, kv_heads != 0u);
+    let qbase = qpos * stride + head * d;
+    let scale = inverseSqrt(f32(d));
+
+    qs[t] = 0.0;
+    if (t < d) { qs[t] = q[qbase + t]; }
+    workgroupBarrier();
+
+    var m_prev = -1e30;
+    var l_val = 0.0;
+    var acc_v = 0.0;
+    for (var base = 0u; base < span; base = base + 64u) {
+        let kk = base + t;
+        var score = -1e30;
+        if (kk < span) {
+            let kbase = (start + kk) * kv_stride + kv_head * d;
+            var dot = 0.0;
+            for (var i = 0u; i < d; i = i + 1u) {
+                dot = dot + qs[i] * k[kbase + i];
+            }
+            score = dot * scale;
+        }
+        red[t] = score;
+        workgroupBarrier();
+        for (var stride2 = 32u; stride2 > 0u; stride2 = stride2 >> 1u) {
+            if (t < stride2) { red[t] = max(red[t], red[t + stride2]); }
+            workgroupBarrier();
+        }
+        let tile_max = red[0];
+        let new_max = max(m_prev, tile_max);
+        var rescale = 0.0;
+        if (base > 0u) { rescale = exp(m_prev - new_max); }
+        var w_t = 0.0;
+        if (kk < span) { w_t = exp(score - new_max); }
+        tile_w[t] = w_t;
+        workgroupBarrier();
+        red2[t] = w_t;
+        workgroupBarrier();
+        for (var stride2 = 32u; stride2 > 0u; stride2 = stride2 >> 1u) {
+            if (t < stride2) { red2[t] = red2[t] + red2[t + stride2]; }
+            workgroupBarrier();
+        }
+        let tile_sum = red2[0];
+        workgroupBarrier();
+        l_val = l_val * rescale + tile_sum;
+        acc_v = acc_v * rescale;
+        let count = min(64u, span - base);
+        for (var u = 0u; u < count; u = u + 1u) {
+            acc_v = acc_v + tile_w[u] * v[(start + base + u) * kv_stride + kv_head * d + t];
+        }
+        workgroupBarrier();
+        m_prev = new_max;
+        workgroupBarrier();
+    }
+    if (t < d) { out[qbase + t] = acc_v / l_val; }
+}
+"#;
+
+/// FP16 K/V counterpart of [`FLASH_ATTENTION_F32`].
+///
+/// All loads are widened to f32 before dot products, online softmax and V
+/// accumulation; softmax state, q staging and output stay f32.
+pub const FLASH_ATTENTION_F16: &str = r#"
+enable f16;
+// 0=T 1=heads 2=head_dim 3=window 4=kv_heads (0 = expanded layout)
+@group(0) @binding(0) var<storage, read> q: array<f16>;
+@group(0) @binding(1) var<storage, read> k: array<f16>;
+@group(0) @binding(2) var<storage, read> v: array<f16>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 5>;
+
+var<workgroup> qs: array<f32, 64>;
+var<workgroup> tile_w: array<f32, 64>;
+var<workgroup> red: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let heads = p[1];
+    let d = p[2];
+    let window = p[3];
+    let kv_heads = p[4];
+    let row = wid.x;
+    let qpos = row / heads;
+    let head = row % heads;
+    let t = lid.x;
+    let start = select(0u, qpos + 1u - window, qpos + 1u > window);
+    let span = qpos + 1u - start;
+    let stride = heads * d;
+    let group = max(heads / max(kv_heads, 1u), 1u);
+    let kv_stride = select(stride, kv_heads * d, kv_heads != 0u);
+    let kv_head = select(head, head / group, kv_heads != 0u);
+    let qbase = qpos * stride + head * d;
+    let scale = inverseSqrt(f32(d));
+
+    qs[t] = 0.0;
+    if (t < d) { qs[t] = f32(q[qbase + t]); }
+    workgroupBarrier();
+
+    var m_prev = -1e30;
+    var l_val = 0.0;
+    var acc_v = 0.0;
+    for (var base = 0u; base < span; base = base + 64u) {
+        let kk = base + t;
+        var score = -1e30;
+        if (kk < span) {
+            let kbase = (start + kk) * kv_stride + kv_head * d;
+            var dot = 0.0;
+            for (var i = 0u; i < d; i = i + 1u) {
+                dot = dot + qs[i] * f32(k[kbase + i]);
+            }
+            score = dot * scale;
+        }
+        red[t] = score;
+        workgroupBarrier();
+        for (var stride2 = 32u; stride2 > 0u; stride2 = stride2 >> 1u) {
+            if (t < stride2) { red[t] = max(red[t], red[t + stride2]); }
+            workgroupBarrier();
+        }
+        let tile_max = red[0];
+        let new_max = max(m_prev, tile_max);
+        var rescale = 0.0;
+        if (base > 0u) { rescale = exp(m_prev - new_max); }
+        var w_t = 0.0;
+        if (kk < span) { w_t = exp(score - new_max); }
+        tile_w[t] = w_t;
+        workgroupBarrier();
+        red[t] = w_t;
+        workgroupBarrier();
+        for (var stride2 = 32u; stride2 > 0u; stride2 = stride2 >> 1u) {
+            if (t < stride2) { red[t] = red[t] + red[t + stride2]; }
+            workgroupBarrier();
+        }
+        let tile_sum = red[0];
+        workgroupBarrier();
+        l_val = l_val * rescale + tile_sum;
+        acc_v = acc_v * rescale;
+        let count = min(64u, span - base);
+        for (var u = 0u; u < count; u = u + 1u) {
+            acc_v = acc_v + tile_w[u] * f32(v[(start + base + u) * kv_stride + kv_head * d + t]);
+        }
+        workgroupBarrier();
+        m_prev = new_max;
+        workgroupBarrier();
+    }
+    if (t < d) { out[qbase + t] = acc_v / l_val; }
+}
+"#;
+
+/// Subgroup twin of [`FLASH_ATTENTION_F32`]. Subgroup max/add reduce each
+/// 64-key tile before a small shared-memory merge across subgroups; no
+/// `enable subgroups;` directive is used (wgpu 30 enables it via `Features`).
+pub const FLASH_ATTENTION_SG_F32: &str = r#"
+// 0=T 1=heads 2=head_dim 3=window 4=kv_heads (0 = expanded layout)
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 5>;
+
+var<workgroup> qs: array<f32, 64>;
+var<workgroup> tile_w: array<f32, 64>;
+var<workgroup> sg_max: array<f32, 16>;
+var<workgroup> sg_sum: array<f32, 16>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_size) sg: u32,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let heads = p[1];
+    let d = p[2];
+    let window = p[3];
+    let kv_heads = p[4];
+    let row = wid.x;
+    let qpos = row / heads;
+    let head = row % heads;
+    let t = lid.x;
+    let sid = t / sg;
+    let ns = (63u + sg) / sg;
+    let start = select(0u, qpos + 1u - window, qpos + 1u > window);
+    let span = qpos + 1u - start;
+    let stride = heads * d;
+    let group = max(heads / max(kv_heads, 1u), 1u);
+    let kv_stride = select(stride, kv_heads * d, kv_heads != 0u);
+    let kv_head = select(head, head / group, kv_heads != 0u);
+    let qbase = qpos * stride + head * d;
+    let scale = inverseSqrt(f32(d));
+
+    qs[t] = 0.0;
+    if (t < d) { qs[t] = q[qbase + t]; }
+    workgroupBarrier();
+
+    var m_prev = -1e30;
+    var l_val = 0.0;
+    var acc_v = 0.0;
+    for (var base = 0u; base < span; base = base + 64u) {
+        let kk = base + t;
+        var score = -1e30;
+        if (kk < span) {
+            let kbase = (start + kk) * kv_stride + kv_head * d;
+            var dot = 0.0;
+            for (var i = 0u; i < d; i = i + 1u) {
+                dot = dot + qs[i] * k[kbase + i];
+            }
+            score = dot * scale;
+        }
+        let sg_mx = subgroupMax(score);
+        if (sl == 0u && sid < 16u) { sg_max[sid] = sg_mx; }
+        workgroupBarrier();
+        var tile_max = -1e30;
+        for (var j = 0u; j < ns; j = j + 1u) { tile_max = max(tile_max, sg_max[j]); }
+        let new_max = max(m_prev, tile_max);
+        var rescale = 0.0;
+        if (base > 0u) { rescale = exp(m_prev - new_max); }
+        var w_t = 0.0;
+        if (kk < span) { w_t = exp(score - new_max); }
+        tile_w[t] = w_t;
+        let sg_sm = subgroupAdd(w_t);
+        if (sl == 0u && sid < 16u) { sg_sum[sid] = sg_sm; }
+        workgroupBarrier();
+        var tile_sum = 0.0;
+        for (var j = 0u; j < ns; j = j + 1u) { tile_sum = tile_sum + sg_sum[j]; }
+        workgroupBarrier();
+        l_val = l_val * rescale + tile_sum;
+        acc_v = acc_v * rescale;
+        let count = min(64u, span - base);
+        for (var u = 0u; u < count; u = u + 1u) {
+            acc_v = acc_v + tile_w[u] * v[(start + base + u) * kv_stride + kv_head * d + t];
+        }
+        workgroupBarrier();
+        m_prev = new_max;
+        workgroupBarrier();
+    }
+    if (t < d) { out[qbase + t] = acc_v / l_val; }
 }
 "#;
 
@@ -1028,13 +1629,255 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 }
 "#;
 
+/// FP16-weight counterpart of [`CONV1D_CL_SNAKE_F32`].
+///
+/// Weight loads are explicitly widened to f32 before any FMA; activations,
+/// Snake parameters, bias and output remain f32. The coalesced 4x4 tile layout
+/// is identical to the F32 kernel.
+pub const CONV1D_CL_SNAKE_F16: &str = r#"
+enable f16;
+// 0=cin
+// 0=cin 1=cout 2=ks 3=dilation 4=stride 5=pad 6=t_in 7=t_out
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f16>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read> alpha: array<f32>;
+@group(0) @binding(4) var<storage, read> beta: array<f32>;
+@group(0) @binding(5) var<storage, read_write> y: array<f32>;
+@group(0) @binding(6) var<storage, read> p: array<u32, 9>;
+// p[8] == 1u enables the SnakeBeta form (otherwise raw x is staged).
+
+const TT: u32 = 64u;
+const CT: u32 = 64u;
+const CI: u32 = 16u;
+const PAD: u32 = 129u;
+// 16 channels x 129 padded timesteps = 8,256 B, plus a 16 x 65 weight tile
+// (4,160 B), together 12,416 B <= 16 KiB.
+var<workgroup> stage: array<f32, 16 * 129>;
+var<workgroup> w_tile: array<f32, 16 * 65>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(local_invocation_index) tid: u32,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t0 = wid.x * TT;
+    let co0 = wid.y * CT;
+    let trow = lid.y;
+    let tcol = lid.x;
+    let span = (p[2] - 1u) * p[3] + 1u;
+    let win_len = TT * p[4] + span;
+
+    var a00: f32 = 0.0;
+    var a01: f32 = 0.0;
+    var a02: f32 = 0.0;
+    var a03: f32 = 0.0;
+    var a10: f32 = 0.0;
+    var a11: f32 = 0.0;
+    var a12: f32 = 0.0;
+    var a13: f32 = 0.0;
+    var a20: f32 = 0.0;
+    var a21: f32 = 0.0;
+    var a22: f32 = 0.0;
+    var a23: f32 = 0.0;
+    var a30: f32 = 0.0;
+    var a31: f32 = 0.0;
+    var a32: f32 = 0.0;
+    var a33: f32 = 0.0;
+
+    let chunks = (p[0] + CI - 1u) / CI;
+    for (var c0 = 0u; c0 < chunks; c0 = c0 + 1u) {
+        for (var i = tid; i < CI * win_len; i = i + 256u) {
+            let ci_local = i % CI;
+            let j = i / CI;
+            let ci = c0 * CI + ci_local;
+            var value = 0.0;
+            if (ci < p[0]) {
+                let src = i32(t0 * p[4]) + i32(j) - i32(p[5]);
+                if (src >= 0 && src < i32(p[6])) {
+                    let raw = x[u32(src) * p[0] + ci];
+                    if (p[8] == 1u) {
+                        let s = sin(raw * alpha[ci]);
+                        value = raw + s * s / beta[ci];
+                    } else {
+                        value = raw;
+                    }
+                }
+            }
+            stage[ci_local * PAD + j] = value;
+        }
+        workgroupBarrier();
+
+        for (var tap = 0u; tap < p[2]; tap = tap + 1u) {
+            for (var wi = tid; wi < CI * CT; wi = wi + 256u) {
+                let ci_w = wi / CT;
+                let co_w = wi % CT;
+                let ci = c0 * CI + ci_w;
+                let co = co0 + co_w;
+                var wv = 0.0;
+                if (ci < p[0] && co < p[1]) {
+                    wv = f32(w[(tap * p[0] + ci) * p[1] + co]);
+                }
+                w_tile[ci_w * 65u + co_w] = wv;
+            }
+            workgroupBarrier();
+            for (var ci_local = 0u; ci_local < CI; ci_local = ci_local + 1u) {
+                let s_base = ci_local * PAD + tap * p[3];
+                let x0 = f32(stage[s_base + (trow + 0u) * p[4]]);
+                let x1 = f32(stage[s_base + (trow + 16u) * p[4]]);
+                let x2 = f32(stage[s_base + (trow + 32u) * p[4]]);
+                let x3 = f32(stage[s_base + (trow + 48u) * p[4]]);
+                let w_base = ci_local * 65u + tcol;
+                let w0 = f32(w_tile[w_base + 0u]);
+                let w1 = f32(w_tile[w_base + 16u]);
+                let w2 = f32(w_tile[w_base + 32u]);
+                let w3 = f32(w_tile[w_base + 48u]);
+                a00 = fma(x0, w0, a00);
+                a01 = fma(x0, w1, a01);
+                a02 = fma(x0, w2, a02);
+                a03 = fma(x0, w3, a03);
+                a10 = fma(x1, w0, a10);
+                a11 = fma(x1, w1, a11);
+                a12 = fma(x1, w2, a12);
+                a13 = fma(x1, w3, a13);
+                a20 = fma(x2, w0, a20);
+                a21 = fma(x2, w1, a21);
+                a22 = fma(x2, w2, a22);
+                a23 = fma(x2, w3, a23);
+                a30 = fma(x3, w0, a30);
+                a31 = fma(x3, w1, a31);
+                a32 = fma(x3, w2, a32);
+                a33 = fma(x3, w3, a33);
+            }
+            workgroupBarrier();
+        }
+    }
+
+        {
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a00 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a01 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a02 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a03 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a10 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a11 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a12 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a13 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a20 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a21 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a22 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a23 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a30 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a31 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a32 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a33 + b[co];
+            }
+        }
+}
+"#;
+
 /// Register-blocked channels-last conv: 8 timesteps x 8 output channels per
 /// thread (64 named accumulators), 16 staged input channels per chunk. The
 /// previous staged kernel read its staged window through a runtime-indexed
 /// local array, which spilled to local memory; with named registers the inner
 /// loop is 64 FMAs against 8 shared + 8 coalesced global loads. Same bindings
 /// and packed weights as CONV1D_REG_GPU (channels-last x, [(tap*cin+ci)*cout+co]).
-pub const CONV1D_REG8_F32: &str = r#"
+/// Channels-last causal conv: 4x4 register tile per thread (16 accumulated
+/// outputs), coalesced staging and coalesced weight/output access. Replaces the
+/// old 8x8 kernel with 100% uncoalesced staging and 64 spilling accumulators.
+pub const CONV1D_CL_F32: &str = r#"
+// 0=cin
 // 0=cin 1=cout 2=ks 3=dilation 4=stride 5=pad 6=t_in 7=t_out
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(1) var<storage, read> w: array<f32>;
@@ -1045,24 +1888,20 @@ pub const CONV1D_REG8_F32: &str = r#"
 const TT: u32 = 64u;
 const CT: u32 = 64u;
 const CI: u32 = 16u;
-/// Input window per staged channel: `TT * stride + (ks - 1) * dilation + 1`.
-/// The only caller (`codec::seanet::causal_conv`) runs stride 1 with ks in
-/// {1, 3, 7} and dilation in {1, 3, 9}, so the widest window is 64 + 54 + 1 =
-/// 119. The array used to be sized 576 per channel (36 KB of workgroup memory),
-/// which capped occupancy at two workgroups per SM on the P104 and ran these
-/// convolutions at ~500 GFLOP/s instead of the kernel's ~1 TFLOP/s ceiling.
-const WIN_MAX: u32 = 128u;
+const PAD: u32 = 129u;
+// 16 channels x 129 padded timesteps = 8,256 B, plus a 16 x 65 weight tile
+// (4,160 B), together 12,416 B <= 16 KiB.
+var<workgroup> stage: array<f32, 16 * 129>;
+var<workgroup> w_tile: array<f32, 16 * 65>;
 
-var<workgroup> stage: array<f32, 16 * 128>;
-
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(16, 16)
 fn main(@builtin(workgroup_id) wid: vec3<u32>,
         @builtin(local_invocation_index) tid: u32,
         @builtin(local_invocation_id) lid: vec3<u32>) {
     let t0 = wid.x * TT;
     let co0 = wid.y * CT;
-    let t_base = t0 + lid.y * 8u;
-    let c_base = co0 + lid.x * 8u;
+    let trow = lid.y;
+    let tcol = lid.x;
     let span = (p[2] - 1u) * p[3] + 1u;
     let win_len = TT * p[4] + span;
 
@@ -1070,72 +1909,24 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
     var a01: f32 = 0.0;
     var a02: f32 = 0.0;
     var a03: f32 = 0.0;
-    var a04: f32 = 0.0;
-    var a05: f32 = 0.0;
-    var a06: f32 = 0.0;
-    var a07: f32 = 0.0;
     var a10: f32 = 0.0;
     var a11: f32 = 0.0;
     var a12: f32 = 0.0;
     var a13: f32 = 0.0;
-    var a14: f32 = 0.0;
-    var a15: f32 = 0.0;
-    var a16: f32 = 0.0;
-    var a17: f32 = 0.0;
     var a20: f32 = 0.0;
     var a21: f32 = 0.0;
     var a22: f32 = 0.0;
     var a23: f32 = 0.0;
-    var a24: f32 = 0.0;
-    var a25: f32 = 0.0;
-    var a26: f32 = 0.0;
-    var a27: f32 = 0.0;
     var a30: f32 = 0.0;
     var a31: f32 = 0.0;
     var a32: f32 = 0.0;
     var a33: f32 = 0.0;
-    var a34: f32 = 0.0;
-    var a35: f32 = 0.0;
-    var a36: f32 = 0.0;
-    var a37: f32 = 0.0;
-    var a40: f32 = 0.0;
-    var a41: f32 = 0.0;
-    var a42: f32 = 0.0;
-    var a43: f32 = 0.0;
-    var a44: f32 = 0.0;
-    var a45: f32 = 0.0;
-    var a46: f32 = 0.0;
-    var a47: f32 = 0.0;
-    var a50: f32 = 0.0;
-    var a51: f32 = 0.0;
-    var a52: f32 = 0.0;
-    var a53: f32 = 0.0;
-    var a54: f32 = 0.0;
-    var a55: f32 = 0.0;
-    var a56: f32 = 0.0;
-    var a57: f32 = 0.0;
-    var a60: f32 = 0.0;
-    var a61: f32 = 0.0;
-    var a62: f32 = 0.0;
-    var a63: f32 = 0.0;
-    var a64: f32 = 0.0;
-    var a65: f32 = 0.0;
-    var a66: f32 = 0.0;
-    var a67: f32 = 0.0;
-    var a70: f32 = 0.0;
-    var a71: f32 = 0.0;
-    var a72: f32 = 0.0;
-    var a73: f32 = 0.0;
-    var a74: f32 = 0.0;
-    var a75: f32 = 0.0;
-    var a76: f32 = 0.0;
-    var a77: f32 = 0.0;
 
     let chunks = (p[0] + CI - 1u) / CI;
     for (var c0 = 0u; c0 < chunks; c0 = c0 + 1u) {
-        for (var i = tid; i < CI * win_len; i = i + 64u) {
-            let ci_local = i / win_len;
-            let j = i % win_len;
+        for (var i = tid; i < CI * win_len; i = i + 256u) {
+            let ci_local = i % CI;
+            let j = i / CI;
             let ci = c0 * CI + ci_local;
             var value = 0.0;
             if (ci < p[0]) {
@@ -1144,549 +1935,583 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
                     value = x[u32(src) * p[0] + ci];
                 }
             }
-            stage[ci_local * win_len + j] = value;
+            stage[ci_local * PAD + j] = value;
         }
         workgroupBarrier();
 
-        for (var ci_local = 0u; ci_local < CI; ci_local = ci_local + 1u) {
-            let ci = c0 * CI + ci_local;
-            if (ci >= p[0]) { continue; }
-            for (var tap = 0u; tap < p[2]; tap = tap + 1u) {
-                let x0 = stage[ci_local * win_len + (lid.y * 8u + 0u) * p[4] + tap * p[3]];
-                let x1 = stage[ci_local * win_len + (lid.y * 8u + 1u) * p[4] + tap * p[3]];
-                let x2 = stage[ci_local * win_len + (lid.y * 8u + 2u) * p[4] + tap * p[3]];
-                let x3 = stage[ci_local * win_len + (lid.y * 8u + 3u) * p[4] + tap * p[3]];
-                let x4 = stage[ci_local * win_len + (lid.y * 8u + 4u) * p[4] + tap * p[3]];
-                let x5 = stage[ci_local * win_len + (lid.y * 8u + 5u) * p[4] + tap * p[3]];
-                let x6 = stage[ci_local * win_len + (lid.y * 8u + 6u) * p[4] + tap * p[3]];
-                let x7 = stage[ci_local * win_len + (lid.y * 8u + 7u) * p[4] + tap * p[3]];
-                let wbase = (tap * p[0] + ci) * p[1] + c_base;
-                let w0 = w[wbase];
-                let w1 = w[wbase + 1u];
-                let w2 = w[wbase + 2u];
-                let w3 = w[wbase + 3u];
-                let w4 = w[wbase + 4u];
-                let w5 = w[wbase + 5u];
-                let w6 = w[wbase + 6u];
-                let w7 = w[wbase + 7u];
-                a00 = a00 + x0 * w0;
-                a01 = a01 + x0 * w1;
-                a02 = a02 + x0 * w2;
-                a03 = a03 + x0 * w3;
-                a04 = a04 + x0 * w4;
-                a05 = a05 + x0 * w5;
-                a06 = a06 + x0 * w6;
-                a07 = a07 + x0 * w7;
-                a10 = a10 + x1 * w0;
-                a11 = a11 + x1 * w1;
-                a12 = a12 + x1 * w2;
-                a13 = a13 + x1 * w3;
-                a14 = a14 + x1 * w4;
-                a15 = a15 + x1 * w5;
-                a16 = a16 + x1 * w6;
-                a17 = a17 + x1 * w7;
-                a20 = a20 + x2 * w0;
-                a21 = a21 + x2 * w1;
-                a22 = a22 + x2 * w2;
-                a23 = a23 + x2 * w3;
-                a24 = a24 + x2 * w4;
-                a25 = a25 + x2 * w5;
-                a26 = a26 + x2 * w6;
-                a27 = a27 + x2 * w7;
-                a30 = a30 + x3 * w0;
-                a31 = a31 + x3 * w1;
-                a32 = a32 + x3 * w2;
-                a33 = a33 + x3 * w3;
-                a34 = a34 + x3 * w4;
-                a35 = a35 + x3 * w5;
-                a36 = a36 + x3 * w6;
-                a37 = a37 + x3 * w7;
-                a40 = a40 + x4 * w0;
-                a41 = a41 + x4 * w1;
-                a42 = a42 + x4 * w2;
-                a43 = a43 + x4 * w3;
-                a44 = a44 + x4 * w4;
-                a45 = a45 + x4 * w5;
-                a46 = a46 + x4 * w6;
-                a47 = a47 + x4 * w7;
-                a50 = a50 + x5 * w0;
-                a51 = a51 + x5 * w1;
-                a52 = a52 + x5 * w2;
-                a53 = a53 + x5 * w3;
-                a54 = a54 + x5 * w4;
-                a55 = a55 + x5 * w5;
-                a56 = a56 + x5 * w6;
-                a57 = a57 + x5 * w7;
-                a60 = a60 + x6 * w0;
-                a61 = a61 + x6 * w1;
-                a62 = a62 + x6 * w2;
-                a63 = a63 + x6 * w3;
-                a64 = a64 + x6 * w4;
-                a65 = a65 + x6 * w5;
-                a66 = a66 + x6 * w6;
-                a67 = a67 + x6 * w7;
-                a70 = a70 + x7 * w0;
-                a71 = a71 + x7 * w1;
-                a72 = a72 + x7 * w2;
-                a73 = a73 + x7 * w3;
-                a74 = a74 + x7 * w4;
-                a75 = a75 + x7 * w5;
-                a76 = a76 + x7 * w6;
-                a77 = a77 + x7 * w7;
+        for (var tap = 0u; tap < p[2]; tap = tap + 1u) {
+            for (var wi = tid; wi < CI * CT; wi = wi + 256u) {
+                let ci_w = wi / CT;
+                let co_w = wi % CT;
+                let ci = c0 * CI + ci_w;
+                let co = co0 + co_w;
+                var wv = 0.0;
+                if (ci < p[0] && co < p[1]) {
+                    wv = w[(tap * p[0] + ci) * p[1] + co];
+                }
+                w_tile[ci_w * 65u + co_w] = wv;
             }
+            workgroupBarrier();
+            for (var ci_local = 0u; ci_local < CI; ci_local = ci_local + 1u) {
+                let s_base = ci_local * PAD + tap * p[3];
+                let x0 = stage[s_base + (trow + 0u) * p[4]];
+                let x1 = stage[s_base + (trow + 16u) * p[4]];
+                let x2 = stage[s_base + (trow + 32u) * p[4]];
+                let x3 = stage[s_base + (trow + 48u) * p[4]];
+                let w_base = ci_local * 65u + tcol;
+                let w0 = w_tile[w_base + 0u];
+                let w1 = w_tile[w_base + 16u];
+                let w2 = w_tile[w_base + 32u];
+                let w3 = w_tile[w_base + 48u];
+                a00 = fma(x0, w0, a00);
+                a01 = fma(x0, w1, a01);
+                a02 = fma(x0, w2, a02);
+                a03 = fma(x0, w3, a03);
+                a10 = fma(x1, w0, a10);
+                a11 = fma(x1, w1, a11);
+                a12 = fma(x1, w2, a12);
+                a13 = fma(x1, w3, a13);
+                a20 = fma(x2, w0, a20);
+                a21 = fma(x2, w1, a21);
+                a22 = fma(x2, w2, a22);
+                a23 = fma(x2, w3, a23);
+                a30 = fma(x3, w0, a30);
+                a31 = fma(x3, w1, a31);
+                a32 = fma(x3, w2, a32);
+                a33 = fma(x3, w3, a33);
+            }
+            workgroupBarrier();
         }
-        workgroupBarrier();
     }
 
-    // Epilogue: bias + bounds-checked store, 8x8 per thread (channels-last y).
         {
-            let t = t_base + 0u;
-            let co = c_base + 0u;
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 0u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a00 + b[co];
             }
         }
         {
-            let t = t_base + 0u;
-            let co = c_base + 1u;
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 16u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a01 + b[co];
             }
         }
         {
-            let t = t_base + 0u;
-            let co = c_base + 2u;
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 32u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a02 + b[co];
             }
         }
         {
-            let t = t_base + 0u;
-            let co = c_base + 3u;
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 48u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a03 + b[co];
             }
         }
         {
-            let t = t_base + 0u;
-            let co = c_base + 4u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a04 + b[co];
-            }
-        }
-        {
-            let t = t_base + 0u;
-            let co = c_base + 5u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a05 + b[co];
-            }
-        }
-        {
-            let t = t_base + 0u;
-            let co = c_base + 6u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a06 + b[co];
-            }
-        }
-        {
-            let t = t_base + 0u;
-            let co = c_base + 7u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a07 + b[co];
-            }
-        }
-        {
-            let t = t_base + 1u;
-            let co = c_base + 0u;
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 0u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a10 + b[co];
             }
         }
         {
-            let t = t_base + 1u;
-            let co = c_base + 1u;
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 16u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a11 + b[co];
             }
         }
         {
-            let t = t_base + 1u;
-            let co = c_base + 2u;
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 32u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a12 + b[co];
             }
         }
         {
-            let t = t_base + 1u;
-            let co = c_base + 3u;
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 48u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a13 + b[co];
             }
         }
         {
-            let t = t_base + 1u;
-            let co = c_base + 4u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a14 + b[co];
-            }
-        }
-        {
-            let t = t_base + 1u;
-            let co = c_base + 5u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a15 + b[co];
-            }
-        }
-        {
-            let t = t_base + 1u;
-            let co = c_base + 6u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a16 + b[co];
-            }
-        }
-        {
-            let t = t_base + 1u;
-            let co = c_base + 7u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a17 + b[co];
-            }
-        }
-        {
-            let t = t_base + 2u;
-            let co = c_base + 0u;
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 0u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a20 + b[co];
             }
         }
         {
-            let t = t_base + 2u;
-            let co = c_base + 1u;
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 16u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a21 + b[co];
             }
         }
         {
-            let t = t_base + 2u;
-            let co = c_base + 2u;
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 32u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a22 + b[co];
             }
         }
         {
-            let t = t_base + 2u;
-            let co = c_base + 3u;
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 48u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a23 + b[co];
             }
         }
         {
-            let t = t_base + 2u;
-            let co = c_base + 4u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a24 + b[co];
-            }
-        }
-        {
-            let t = t_base + 2u;
-            let co = c_base + 5u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a25 + b[co];
-            }
-        }
-        {
-            let t = t_base + 2u;
-            let co = c_base + 6u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a26 + b[co];
-            }
-        }
-        {
-            let t = t_base + 2u;
-            let co = c_base + 7u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a27 + b[co];
-            }
-        }
-        {
-            let t = t_base + 3u;
-            let co = c_base + 0u;
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 0u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a30 + b[co];
             }
         }
         {
-            let t = t_base + 3u;
-            let co = c_base + 1u;
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 16u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a31 + b[co];
             }
         }
         {
-            let t = t_base + 3u;
-            let co = c_base + 2u;
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 32u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a32 + b[co];
             }
         }
         {
-            let t = t_base + 3u;
-            let co = c_base + 3u;
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 48u;
             if (t < p[7] && co < p[1]) {
                 y[t * p[1] + co] = a33 + b[co];
             }
         }
+}
+"#;
+
+/// Channels-last causal conv with SnakeBeta fused into the input staging pass.
+/// 4x4 register tile per thread, 100% coalesced staging and weight loads, and
+/// 8,256 B of padded workgroup memory. Zero-padded taps stay exactly zero.
+pub const CONV1D_CL_SNAKE_F32: &str = r#"
+// 0=cin
+// 0=cin 1=cout 2=ks 3=dilation 4=stride 5=pad 6=t_in 7=t_out
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read> alpha: array<f32>;
+@group(0) @binding(4) var<storage, read> beta: array<f32>;
+@group(0) @binding(5) var<storage, read_write> y: array<f32>;
+@group(0) @binding(6) var<storage, read> p: array<u32, 8>;
+
+const TT: u32 = 64u;
+const CT: u32 = 64u;
+const CI: u32 = 16u;
+const PAD: u32 = 129u;
+// 16 channels x 129 padded timesteps = 8,256 B, plus a 16 x 65 weight tile
+// (4,160 B), together 12,416 B <= 16 KiB.
+var<workgroup> stage: array<f32, 16 * 129>;
+var<workgroup> w_tile: array<f32, 16 * 65>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(local_invocation_index) tid: u32,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t0 = wid.x * TT;
+    let co0 = wid.y * CT;
+    let trow = lid.y;
+    let tcol = lid.x;
+    let span = (p[2] - 1u) * p[3] + 1u;
+    let win_len = TT * p[4] + span;
+
+    var a00: f32 = 0.0;
+    var a01: f32 = 0.0;
+    var a02: f32 = 0.0;
+    var a03: f32 = 0.0;
+    var a10: f32 = 0.0;
+    var a11: f32 = 0.0;
+    var a12: f32 = 0.0;
+    var a13: f32 = 0.0;
+    var a20: f32 = 0.0;
+    var a21: f32 = 0.0;
+    var a22: f32 = 0.0;
+    var a23: f32 = 0.0;
+    var a30: f32 = 0.0;
+    var a31: f32 = 0.0;
+    var a32: f32 = 0.0;
+    var a33: f32 = 0.0;
+
+    let chunks = (p[0] + CI - 1u) / CI;
+    for (var c0 = 0u; c0 < chunks; c0 = c0 + 1u) {
+        for (var i = tid; i < CI * win_len; i = i + 256u) {
+            let ci_local = i % CI;
+            let j = i / CI;
+            let ci = c0 * CI + ci_local;
+            var value = 0.0;
+            if (ci < p[0]) {
+                let src = i32(t0 * p[4]) + i32(j) - i32(p[5]);
+                if (src >= 0 && src < i32(p[6])) {
+                    let raw = x[u32(src) * p[0] + ci];
+                    let s = sin(raw * alpha[ci]);
+                    value = raw + s * s / beta[ci];
+                }
+            }
+            stage[ci_local * PAD + j] = value;
+        }
+        workgroupBarrier();
+
+        for (var tap = 0u; tap < p[2]; tap = tap + 1u) {
+            for (var wi = tid; wi < CI * CT; wi = wi + 256u) {
+                let ci_w = wi / CT;
+                let co_w = wi % CT;
+                let ci = c0 * CI + ci_w;
+                let co = co0 + co_w;
+                var wv = 0.0;
+                if (ci < p[0] && co < p[1]) {
+                    wv = w[(tap * p[0] + ci) * p[1] + co];
+                }
+                w_tile[ci_w * 65u + co_w] = wv;
+            }
+            workgroupBarrier();
+            for (var ci_local = 0u; ci_local < CI; ci_local = ci_local + 1u) {
+                let s_base = ci_local * PAD + tap * p[3];
+                let x0 = stage[s_base + (trow + 0u) * p[4]];
+                let x1 = stage[s_base + (trow + 16u) * p[4]];
+                let x2 = stage[s_base + (trow + 32u) * p[4]];
+                let x3 = stage[s_base + (trow + 48u) * p[4]];
+                let w_base = ci_local * 65u + tcol;
+                let w0 = w_tile[w_base + 0u];
+                let w1 = w_tile[w_base + 16u];
+                let w2 = w_tile[w_base + 32u];
+                let w3 = w_tile[w_base + 48u];
+                a00 = fma(x0, w0, a00);
+                a01 = fma(x0, w1, a01);
+                a02 = fma(x0, w2, a02);
+                a03 = fma(x0, w3, a03);
+                a10 = fma(x1, w0, a10);
+                a11 = fma(x1, w1, a11);
+                a12 = fma(x1, w2, a12);
+                a13 = fma(x1, w3, a13);
+                a20 = fma(x2, w0, a20);
+                a21 = fma(x2, w1, a21);
+                a22 = fma(x2, w2, a22);
+                a23 = fma(x2, w3, a23);
+                a30 = fma(x3, w0, a30);
+                a31 = fma(x3, w1, a31);
+                a32 = fma(x3, w2, a32);
+                a33 = fma(x3, w3, a33);
+            }
+            workgroupBarrier();
+        }
+    }
+
         {
-            let t = t_base + 3u;
-            let co = c_base + 4u;
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 0u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a34 + b[co];
+                y[t * p[1] + co] = a00 + b[co];
             }
         }
         {
-            let t = t_base + 3u;
-            let co = c_base + 5u;
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 16u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a35 + b[co];
+                y[t * p[1] + co] = a01 + b[co];
             }
         }
         {
-            let t = t_base + 3u;
-            let co = c_base + 6u;
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 32u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a36 + b[co];
+                y[t * p[1] + co] = a02 + b[co];
             }
         }
         {
-            let t = t_base + 3u;
-            let co = c_base + 7u;
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 48u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a37 + b[co];
+                y[t * p[1] + co] = a03 + b[co];
             }
         }
         {
-            let t = t_base + 4u;
-            let co = c_base + 0u;
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 0u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a40 + b[co];
+                y[t * p[1] + co] = a10 + b[co];
             }
         }
         {
-            let t = t_base + 4u;
-            let co = c_base + 1u;
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 16u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a41 + b[co];
+                y[t * p[1] + co] = a11 + b[co];
             }
         }
         {
-            let t = t_base + 4u;
-            let co = c_base + 2u;
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 32u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a42 + b[co];
+                y[t * p[1] + co] = a12 + b[co];
             }
         }
         {
-            let t = t_base + 4u;
-            let co = c_base + 3u;
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 48u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a43 + b[co];
+                y[t * p[1] + co] = a13 + b[co];
             }
         }
         {
-            let t = t_base + 4u;
-            let co = c_base + 4u;
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 0u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a44 + b[co];
+                y[t * p[1] + co] = a20 + b[co];
             }
         }
         {
-            let t = t_base + 4u;
-            let co = c_base + 5u;
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 16u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a45 + b[co];
+                y[t * p[1] + co] = a21 + b[co];
             }
         }
         {
-            let t = t_base + 4u;
-            let co = c_base + 6u;
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 32u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a46 + b[co];
+                y[t * p[1] + co] = a22 + b[co];
             }
         }
         {
-            let t = t_base + 4u;
-            let co = c_base + 7u;
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 48u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a47 + b[co];
+                y[t * p[1] + co] = a23 + b[co];
             }
         }
         {
-            let t = t_base + 5u;
-            let co = c_base + 0u;
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 0u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a50 + b[co];
+                y[t * p[1] + co] = a30 + b[co];
             }
         }
         {
-            let t = t_base + 5u;
-            let co = c_base + 1u;
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 16u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a51 + b[co];
+                y[t * p[1] + co] = a31 + b[co];
             }
         }
         {
-            let t = t_base + 5u;
-            let co = c_base + 2u;
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 32u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a52 + b[co];
+                y[t * p[1] + co] = a32 + b[co];
             }
         }
         {
-            let t = t_base + 5u;
-            let co = c_base + 3u;
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 48u;
             if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a53 + b[co];
+                y[t * p[1] + co] = a33 + b[co];
             }
         }
-        {
-            let t = t_base + 5u;
-            let co = c_base + 4u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a54 + b[co];
-            }
+}
+"#;
+
+/// Fused SnakeBeta -> 1x1 GEMM -> bias -> residual, 64x64 tile.
+/// Weight rows are already `[cout, cin]` (the checkpoint's conv2 layout).
+pub const GEMM_64X64_SNAKE_RES_F32: &str = r#"
+// 0=m 1=n 2=k 3=has_bias
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> w: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read> alpha: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> beta: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> res: array<f32>;
+@group(0) @binding(6) var<storage, read_write> y: array<f32>;
+@group(0) @binding(7) var<storage, read> p: array<u32, 4>;
+
+const BM: u32 = 64u;
+const BK: u32 = 16u;
+var<workgroup> as_tile: array<f32, 16 * 65>;
+var<workgroup> bs_tile: array<f32, 16 * 65>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(local_invocation_index) li: u32) {
+    let row0 = wid.x * BM;
+    let col0 = wid.y * BM;
+    let trow = li / 16u;
+    let tcol = li % 16u;
+    var a00 = 0.0;
+    var a01 = 0.0;
+    var a02 = 0.0;
+    var a03 = 0.0;
+    var a10 = 0.0;
+    var a11 = 0.0;
+    var a12 = 0.0;
+    var a13 = 0.0;
+    var a20 = 0.0;
+    var a21 = 0.0;
+    var a22 = 0.0;
+    var a23 = 0.0;
+    var a30 = 0.0;
+    var a31 = 0.0;
+    var a32 = 0.0;
+    var a33 = 0.0;
+
+    var kbase = 0u;
+    loop {
+        if (kbase >= p[2]) { break; }
+        let load_row = li / 4u;
+        let load_k4 = li % 4u;
+        let mrow = row0 + load_row;
+        let ncol = col0 + load_row;
+        let k4 = p[2] / 4u;
+        let k4base = kbase / 4u;
+        var xv = vec4<f32>(0.0);
+        var bv = vec4<f32>(0.0);
+        if (mrow < p[0] && k4base + load_k4 < k4) {
+            xv = x[mrow * k4 + k4base + load_k4];
+            let av = alpha[k4base + load_k4];
+            let btv = beta[k4base + load_k4];
+            let s = sin(xv * av);
+            xv = xv + (s * s) / btv;
         }
-        {
-            let t = t_base + 5u;
-            let co = c_base + 5u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a55 + b[co];
-            }
+        if (ncol < p[1] && k4base + load_k4 < k4) {
+            bv = w[ncol * k4 + k4base + load_k4];
         }
-        {
-            let t = t_base + 5u;
-            let co = c_base + 6u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a56 + b[co];
-            }
+        let slot0 = (load_k4 * 4u) * 65u + load_row;
+        as_tile[slot0] = xv.x;
+        bs_tile[slot0] = bv.x;
+        as_tile[slot0 + 65u] = xv.y;
+        bs_tile[slot0 + 65u] = bv.y;
+        as_tile[slot0 + 130u] = xv.z;
+        bs_tile[slot0 + 130u] = bv.z;
+        as_tile[slot0 + 195u] = xv.w;
+        bs_tile[slot0 + 195u] = bv.w;
+        workgroupBarrier();
+        for (var kk = 0u; kk < BK; kk = kk + 1u) {
+            if (kbase + kk >= p[2]) { break; }
+            let av0 = as_tile[kk * 65u + trow];
+            let av1 = as_tile[kk * 65u + trow + 16u];
+            let av2 = as_tile[kk * 65u + trow + 32u];
+            let av3 = as_tile[kk * 65u + trow + 48u];
+            let bv0 = bs_tile[kk * 65u + tcol];
+            let bv1 = bs_tile[kk * 65u + tcol + 16u];
+            let bv2 = bs_tile[kk * 65u + tcol + 32u];
+            let bv3 = bs_tile[kk * 65u + tcol + 48u];
+            a00 = fma(av0, bv0, a00);
+            a01 = fma(av0, bv1, a01);
+            a02 = fma(av0, bv2, a02);
+            a03 = fma(av0, bv3, a03);
+            a10 = fma(av1, bv0, a10);
+            a11 = fma(av1, bv1, a11);
+            a12 = fma(av1, bv2, a12);
+            a13 = fma(av1, bv3, a13);
+            a20 = fma(av2, bv0, a20);
+            a21 = fma(av2, bv1, a21);
+            a22 = fma(av2, bv2, a22);
+            a23 = fma(av2, bv3, a23);
+            a30 = fma(av3, bv0, a30);
+            a31 = fma(av3, bv1, a31);
+            a32 = fma(av3, bv2, a32);
+            a33 = fma(av3, bv3, a33);
         }
-        {
-            let t = t_base + 5u;
-            let co = c_base + 7u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a57 + b[co];
-            }
-        }
-        {
-            let t = t_base + 6u;
-            let co = c_base + 0u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a60 + b[co];
-            }
-        }
-        {
-            let t = t_base + 6u;
-            let co = c_base + 1u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a61 + b[co];
-            }
-        }
-        {
-            let t = t_base + 6u;
-            let co = c_base + 2u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a62 + b[co];
-            }
-        }
-        {
-            let t = t_base + 6u;
-            let co = c_base + 3u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a63 + b[co];
-            }
-        }
-        {
-            let t = t_base + 6u;
-            let co = c_base + 4u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a64 + b[co];
-            }
-        }
-        {
-            let t = t_base + 6u;
-            let co = c_base + 5u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a65 + b[co];
-            }
-        }
-        {
-            let t = t_base + 6u;
-            let co = c_base + 6u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a66 + b[co];
-            }
-        }
-        {
-            let t = t_base + 6u;
-            let co = c_base + 7u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a67 + b[co];
-            }
-        }
-        {
-            let t = t_base + 7u;
-            let co = c_base + 0u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a70 + b[co];
-            }
-        }
-        {
-            let t = t_base + 7u;
-            let co = c_base + 1u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a71 + b[co];
-            }
-        }
-        {
-            let t = t_base + 7u;
-            let co = c_base + 2u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a72 + b[co];
-            }
-        }
-        {
-            let t = t_base + 7u;
-            let co = c_base + 3u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a73 + b[co];
-            }
-        }
-        {
-            let t = t_base + 7u;
-            let co = c_base + 4u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a74 + b[co];
-            }
-        }
-        {
-            let t = t_base + 7u;
-            let co = c_base + 5u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a75 + b[co];
-            }
-        }
-        {
-            let t = t_base + 7u;
-            let co = c_base + 6u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a76 + b[co];
-            }
-        }
-        {
-            let t = t_base + 7u;
-            let co = c_base + 7u;
-            if (t < p[7] && co < p[1]) {
-                y[t * p[1] + co] = a77 + b[co];
-            }
-        }
+        workgroupBarrier();
+        kbase = kbase + BK;
+    }
+    if (row0 + trow + 0u < p[0] && col0 + tcol + 0u < p[1]) {
+        let rr = row0 + trow + 0u;
+        let cc = col0 + tcol + 0u;
+        y[rr * p[1] + cc] = a00 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 0u < p[0] && col0 + tcol + 16u < p[1]) {
+        let rr = row0 + trow + 0u;
+        let cc = col0 + tcol + 16u;
+        y[rr * p[1] + cc] = a01 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 0u < p[0] && col0 + tcol + 32u < p[1]) {
+        let rr = row0 + trow + 0u;
+        let cc = col0 + tcol + 32u;
+        y[rr * p[1] + cc] = a02 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 0u < p[0] && col0 + tcol + 48u < p[1]) {
+        let rr = row0 + trow + 0u;
+        let cc = col0 + tcol + 48u;
+        y[rr * p[1] + cc] = a03 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 16u < p[0] && col0 + tcol + 0u < p[1]) {
+        let rr = row0 + trow + 16u;
+        let cc = col0 + tcol + 0u;
+        y[rr * p[1] + cc] = a10 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 16u < p[0] && col0 + tcol + 16u < p[1]) {
+        let rr = row0 + trow + 16u;
+        let cc = col0 + tcol + 16u;
+        y[rr * p[1] + cc] = a11 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 16u < p[0] && col0 + tcol + 32u < p[1]) {
+        let rr = row0 + trow + 16u;
+        let cc = col0 + tcol + 32u;
+        y[rr * p[1] + cc] = a12 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 16u < p[0] && col0 + tcol + 48u < p[1]) {
+        let rr = row0 + trow + 16u;
+        let cc = col0 + tcol + 48u;
+        y[rr * p[1] + cc] = a13 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 32u < p[0] && col0 + tcol + 0u < p[1]) {
+        let rr = row0 + trow + 32u;
+        let cc = col0 + tcol + 0u;
+        y[rr * p[1] + cc] = a20 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 32u < p[0] && col0 + tcol + 16u < p[1]) {
+        let rr = row0 + trow + 32u;
+        let cc = col0 + tcol + 16u;
+        y[rr * p[1] + cc] = a21 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 32u < p[0] && col0 + tcol + 32u < p[1]) {
+        let rr = row0 + trow + 32u;
+        let cc = col0 + tcol + 32u;
+        y[rr * p[1] + cc] = a22 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 32u < p[0] && col0 + tcol + 48u < p[1]) {
+        let rr = row0 + trow + 32u;
+        let cc = col0 + tcol + 48u;
+        y[rr * p[1] + cc] = a23 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 48u < p[0] && col0 + tcol + 0u < p[1]) {
+        let rr = row0 + trow + 48u;
+        let cc = col0 + tcol + 0u;
+        y[rr * p[1] + cc] = a30 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 48u < p[0] && col0 + tcol + 16u < p[1]) {
+        let rr = row0 + trow + 48u;
+        let cc = col0 + tcol + 16u;
+        y[rr * p[1] + cc] = a31 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 48u < p[0] && col0 + tcol + 32u < p[1]) {
+        let rr = row0 + trow + 48u;
+        let cc = col0 + tcol + 32u;
+        y[rr * p[1] + cc] = a32 + b[cc] + res[rr * p[1] + cc];
+    }
+    if (row0 + trow + 48u < p[0] && col0 + tcol + 48u < p[1]) {
+        let rr = row0 + trow + 48u;
+        let cc = col0 + tcol + 48u;
+        y[rr * p[1] + cc] = a33 + b[cc] + res[rr * p[1] + cc];
+    }
 }
 "#;
 
@@ -1782,6 +2607,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let row = wid.x * 8u + warp;
     let valid = row < p[1];
     let groups = p[2] / 4u;
+    var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;
+    var acc4 = 0.0; var acc5 = 0.0; var acc6 = 0.0; var acc7 = 0.0;
+    var acc8 = 0.0; var acc9 = 0.0; var acc10 = 0.0; var acc11 = 0.0;
+    var acc12 = 0.0; var acc13 = 0.0; var acc14 = 0.0; var acc15 = 0.0;
     let base = select(0u, row * groups, valid);
     var a0 = 0.0;
     var a1 = 0.0;
@@ -3150,6 +3979,54 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 /// BF16 GEMV uses four accumulators per lane; that is faster but can move a
 /// greedy argmax. This variant is for the LM heads/projection, where the numeric
 
+/// FP16-weight GEMV with f32 activations and accumulators.
+///
+/// Every `vec4<f16>` weight load is widened with `vec4<f32>()` before use.
+pub const GEMV_F16_W: &str = r#"
+enable f16;
+// 0=m 1=n 2=k 3=has_bias
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> w: array<vec4<f16>>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 4>;
+var<workgroup> red: array<array<f32, 32>, 8>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    let row = wid.x * 8u + warp;
+    let groups = p[2] / 4u;
+    var a0 = 0.0;
+    var a1 = 0.0;
+    var a2 = 0.0;
+    var a3 = 0.0;
+    if (row < p[1]) {
+        let base = row * groups;
+        var g = lane;
+        loop {
+            if (g >= groups) { break; }
+            let wv = vec4<f32>(w[base + g]);
+            let xv = x[g];
+            a0 = a0 + xv.x * wv.x;
+            a1 = a1 + xv.y * wv.y;
+            a2 = a2 + xv.z * wv.z;
+            a3 = a3 + xv.w * wv.w;
+            g = g + 32u;
+        }
+    }
+    red[warp][lane] = (a0 + a1) + (a2 + a3);
+    workgroupBarrier();
+    if (lane == 0u && row < p[1]) {
+        var sum = 0.0;
+        for (var j = 0u; j < 32u; j = j + 1u) { sum = sum + red[warp][j]; }
+        if (p[3] == 1u) { sum = sum + b[row]; }
+        y[row] = sum;
+    }
+}
+"#;
+
 /// Subgroup variant of RMS_NORM_F32. The final combine is serial over subgroup
 /// partials in subgroup-id order; correctness does not assume width 32.
 pub const RMS_NORM_F32_SUBGROUP: &str = r#"
@@ -3599,8 +4476,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
     let chunks = (p[0] + CI - 1u) / CI;
     for (var c0 = 0u; c0 < chunks; c0 = c0 + 1u) {
         for (var i = tid; i < CI * win_len; i = i + 256u) {
-            let ci_local = i / win_len;
-            let j = i % win_len;
+            let ci_local = i % CI;
+            let j = i / CI;
             let ci = c0 * CI + ci_local;
             var value = 0.0;
             if (ci < p[0]) {
@@ -3788,8 +4665,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
     let chunks = (p[0] + CI - 1u) / CI;
     for (var c0 = 0u; c0 < chunks; c0 = c0 + 1u) {
         for (var i = tid; i < CI * win_len; i = i + 256u) {
-            let ci_local = i / win_len;
-            let j = i % win_len;
+            let ci_local = i % CI;
+            let j = i / CI;
             let ci = c0 * CI + ci_local;
             var value = 0.0;
             if (ci < p[0]) {
@@ -4001,6 +4878,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// Replicate pad of a channels-last `[time, channels]` tensor.
+pub const REPLICATE_PAD_CL_F32: &str = r#"
+// 0=time 1=channels 2=pad 3=tail
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> y: array<f32>;
+@group(0) @binding(2) var<storage, read> p: array<u32, 4>;
+
+@compute @workgroup_size(128)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let time = p[0];
+    let channels = p[1];
+    let padded = time + p[2] + p[3];
+    let i = gid.x + gid.y * nwg.x * 128u;
+    if (i >= padded * channels) { return; }
+    let t = i / channels;
+    let c = i % channels;
+    var src = 0u;
+    if (t >= p[2]) { src = t - p[2]; }
+    if (src >= time) { src = time - 1u; }
+    y[i] = x[src * channels + c];
+}
+"#;
+
 // ---------------------------------------------------------------------------
 // Shader registry
 // ---------------------------------------------------------------------------
@@ -4018,6 +4918,10 @@ pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("RESIDUAL_F32", RESIDUAL_F32),
     ("LINEAR_F32", LINEAR_F32),
     ("LINEAR_ROW_F32", LINEAR_ROW_F32),
+    ("GEMM_64X64_F32", GEMM_64X64_F32),
+    ("GEMM_64X64_F16", GEMM_64X64_F16),
+    ("GEMV_MULTI_F32", GEMV_MULTI_F32),
+    ("RVQ_ARGMIN_SUB_F32", RVQ_ARGMIN_SUB_F32),
     ("CONV1D_F32", CONV1D_F32),
     ("SNAKE_BETA_F32", SNAKE_BETA_F32),
     ("SNAKE_BETA_CL_F32", SNAKE_BETA_CL_F32),
@@ -4032,6 +4936,9 @@ pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("ADD_SCALED_F32", ADD_SCALED_F32),
     ("ROPE_F32", ROPE_F32),
     ("ATTENTION_F32", ATTENTION_F32),
+    ("FLASH_ATTENTION_F32", FLASH_ATTENTION_F32),
+    ("FLASH_ATTENTION_F16", FLASH_ATTENTION_F16),
+    ("FLASH_ATTENTION_SG_F32", FLASH_ATTENTION_SG_F32),
     ("ATTENTION_DECODE_COMPACT_F32", ATTENTION_DECODE_COMPACT_F32),
     ("CONV1D_DW_F32", CONV1D_DW_F32),
     ("CONV_TRANSPOSE_F32", CONV_TRANSPOSE_F32),
@@ -4054,7 +4961,10 @@ pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("NORM_GEMV_BF16_SG", NORM_GEMV_BF16_SG),
     ("NORM_GATEUP_BF16_SG", NORM_GATEUP_BF16_SG),
     ("SILU_DOWN_BF16_SG", SILU_DOWN_BF16_SG),
-    ("CONV1D_REG8_F32", CONV1D_REG8_F32),
+    ("CONV1D_CL_F32", CONV1D_CL_F32),
+    ("CONV1D_CL_SNAKE_F32", CONV1D_CL_SNAKE_F32),
+    ("CONV1D_CL_SNAKE_F16", CONV1D_CL_SNAKE_F16),
+    ("GEMM_64X64_SNAKE_RES_F32", GEMM_64X64_SNAKE_RES_F32),
     ("GEMV_ADD_F32", GEMV_ADD_F32),
     ("NORM_GATEUP_F32", NORM_GATEUP_F32),
     ("NORM_GEMV_F32", NORM_GEMV_F32),
@@ -4071,6 +4981,7 @@ pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("REPEAT_KV_F32", REPEAT_KV_F32),
     ("ELU_F32", ELU_F32),
     ("GEMV_VEC4_F32", GEMV_VEC4_F32),
+    ("GEMV_F16_W", GEMV_F16_W),
     ("GEMV_F32", GEMV_F32),
     ("EMBED_SUM_F32", EMBED_SUM_F32),
     ("SAMPLE_TOPK_F32", SAMPLE_TOPK_F32),
@@ -4081,6 +4992,7 @@ pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("SNAKE_BETA_F32_OUT", SNAKE_BETA_F32_OUT),
     ("SNAKE_BETA_CL_F32_OUT", SNAKE_BETA_CL_F32_OUT),
     ("REPLICATE_PAD_F32", REPLICATE_PAD_F32),
+    ("REPLICATE_PAD_CL_F32", REPLICATE_PAD_CL_F32),
 ];
 
 /// FNV-1a over every shader source, in registry order.

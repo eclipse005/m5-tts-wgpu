@@ -2,11 +2,13 @@
 //! and the mono output conv. This is where codes become a waveform.
 
 use anyhow::{bail, Result};
+use std::rc::Rc;
 
 use super::Codec;
 use crate::cpu_ops;
 use crate::device::{Device, Tensor};
 use crate::ops::{self, Conv1d};
+use crate::shaders;
 
 /// `CausalConvNet(in, out, kernel, dilation)`: `pad = (kernel - 1) * dilation`,
 /// time preserved. The reference computes the same padding and adds no extra tail
@@ -346,6 +348,262 @@ fn decoder_block(codec: &Codec, x: &Tensor, prefix: &str, upsample_rate: usize) 
 }
 
 impl Codec {
+    /// Zero-transpose channels-last SEANet tail (GPU only).
+    ///
+    /// Every activation stays `[time, channels]`. The phased transposed conv's
+    /// packed rows are `phase * cout + co`, so its output is already CL; the
+    /// final mono conv writes `[samples, 1]`, which is the same bytes as the
+    /// public `[1, samples]` result.
+    fn seanet_impl_cl(&self, upsampled: &Tensor) -> Result<Tensor> {
+        let Device::Gpu(gpu) = self.device() else {
+            bail!("seanet_impl_cl is GPU-only");
+        };
+        let cfg = &self.cfg;
+        let [_, frames] = upsampled.shape();
+        // The upsampler's `[1024, frames]` CF output is transposed once here;
+        // from this point on the whole tail is CL.
+        let mut h = self.device().uninit([frames, cfg.latent_dim])?;
+        crate::gpu_ops::transpose(
+            gpu,
+            upsampled.gpu_buffer()?,
+            h.gpu_buffer()?,
+            cfg.latent_dim,
+            frames,
+        );
+
+        // decoder.0: conv(1024 -> 512, k7), no Snake activation before it.
+        h = self.cl_conv(
+            &h,
+            "decoder.decoder.0.conv.weight",
+            "decoder.decoder.0.conv.bias",
+            cfg.decoder_dim,
+            7,
+            1,
+            6,
+            None,
+        )?;
+
+        for (index, rate) in cfg.upsample_rates.iter().enumerate() {
+            let prefix = format!("decoder.decoder.{}", index + 1);
+            let t_in = h.shape()[0];
+            let cin = h.shape()[1];
+            let cout = cin / 2;
+            let (alpha, beta) = self.snake_vec4_tables(
+                &format!("{prefix}.block.0.alpha"),
+                &format!("{prefix}.block.0.beta"),
+                cin,
+            )?;
+            // block.0 SnakeBeta + block.1 phased transposed conv in one dispatch.
+            // The transposed conv's raw `[cin, cout*ks]` weight must be packed
+            // in phase-major (`phase * cout + co`) order, not forward-conv order.
+            let wname = format!("{prefix}.block.1.conv.weight");
+            let packed_t =
+                self.packed_conv_transpose_phased_cl(&wname, cin, cout, 2 * rate, *rate)?;
+            let bname = format!("{prefix}.block.1.conv.bias");
+            let bias = self.packed_conv_transpose_phased_cl_bias(&bname, cout, *rate)?;
+            let up_cl = self.cl_conv_packed_bias(
+                &h,
+                &packed_t,
+                &bias,
+                cout * rate,
+                2,
+                1,
+                1,
+                Some((&alpha, &beta)),
+            )?;
+            // [t_in, rate*cout] is bit-for-bit the CL tensor [t_in*rate, cout].
+            h = up_cl.handle([t_in * rate, cout])?;
+            for (unit, dilation) in [(2usize, 1usize), (3, 3), (4, 9)] {
+                let up = format!("{prefix}.block.{unit}");
+                let ch = h.shape()[1];
+                let (a1, b1) = self.snake_vec4_tables(
+                    &format!("{up}.act1.alpha"),
+                    &format!("{up}.act1.beta"),
+                    ch,
+                )?;
+                let conv1 = self.cl_conv(
+                    &h,
+                    &format!("{up}.conv1.conv.weight"),
+                    &format!("{up}.conv1.conv.bias"),
+                    ch,
+                    7,
+                    dilation,
+                    (7 - 1) * dilation,
+                    Some((&a1, &b1)),
+                )?;
+                // act2 SnakeBeta + conv2(1x1) + residual in one GEMM dispatch.
+                let (a2, b2) = self.snake_vec4_tables(
+                    &format!("{up}.act2.alpha"),
+                    &format!("{up}.act2.beta"),
+                    ch,
+                )?;
+                let weight = self.tensor(&format!("{up}.conv2.conv.weight"), [ch, ch])?;
+                let bias = self.vector(&format!("{up}.conv2.conv.bias"), ch)?;
+                let [t, _] = conv1.shape();
+                let out = self.device().uninit([t, ch])?;
+                crate::gpu_ops::gemm_64x64_snake_res(
+                    gpu,
+                    conv1.gpu_buffer()?,
+                    weight.gpu_buffer()?,
+                    bias.gpu_buffer()?,
+                    a2.gpu_buffer()?,
+                    b2.gpu_buffer()?,
+                    h.gpu_buffer()?,
+                    out.gpu_buffer()?,
+                    t,
+                    ch,
+                    ch,
+                );
+                h = out;
+            }
+        }
+
+        let ch = h.shape()[1];
+        let (alpha, beta) =
+            self.snake_vec4_tables("decoder.decoder.5.alpha", "decoder.decoder.5.beta", ch)?;
+        let pcm = self.cl_conv(
+            &h,
+            "decoder.decoder.6.conv.weight",
+            "decoder.decoder.6.conv.bias",
+            1,
+            7,
+            1,
+            6,
+            Some((&alpha, &beta)),
+        )?;
+        let clamped = self.device().uninit(pcm.shape())?;
+        crate::gpu_ops::clamp(gpu, pcm.gpu_buffer()?, clamped.gpu_buffer()?, pcm.numel());
+        clamped.handle([1, clamped.shape()[0]])
+    }
+
+    /// One CL causal conv, optionally fusing SnakeBeta into its staging loader.
+    #[allow(clippy::too_many_arguments)]
+    fn cl_conv(
+        &self,
+        x: &Tensor,
+        weight_name: &str,
+        bias_name: &str,
+        cout: usize,
+        ks: usize,
+        dilation: usize,
+        pad: usize,
+        snake: Option<(&Rc<Tensor>, &Rc<Tensor>)>,
+    ) -> Result<Tensor> {
+        let [_, cin] = x.shape();
+        let packed = self.packed_conv1d(weight_name, cout, cin, ks)?;
+        let Device::Gpu(gpu) = self.device() else {
+            return self.cl_conv_packed(x, &packed, bias_name, cout, ks, dilation, pad, snake);
+        };
+        // F16 weight conversion is checked once and cached. Any overflow/NaN
+        // falls back to the existing packed F32 tensor without changing maths.
+        if crate::gpu_ops::f16_enabled(gpu) {
+            let raw = self.weights.get_f32(weight_name)?;
+            let f16 = self
+                .tensor_f16(
+                    &format!("packed.{weight_name}"),
+                    [ks * cin, cout],
+                    &crate::cpu_ops::pack_conv_weights(&raw, cout, cin, ks),
+                )
+                .ok();
+            if let (Some(f16), Some((alpha, beta))) = (f16, snake) {
+                let bias = self.vector(bias_name, cout)?;
+                let out = self.device().uninit([x.shape()[0], cout])?;
+                crate::gpu_ops::conv1d_cl_snake_f16_w(
+                    gpu,
+                    x.gpu_buffer()?,
+                    f16.gpu_buffer()?,
+                    bias.gpu_buffer()?,
+                    alpha.gpu_buffer()?,
+                    beta.gpu_buffer()?,
+                    out.gpu_buffer()?,
+                    cin,
+                    cout,
+                    ks,
+                    dilation,
+                    1,
+                    pad,
+                    x.shape()[0],
+                    x.shape()[0],
+                    true,
+                );
+                return Ok(out);
+            }
+        }
+        self.cl_conv_packed(x, &packed, bias_name, cout, ks, dilation, pad, snake)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cl_conv_packed(
+        &self,
+        x: &Tensor,
+        packed: &Rc<Tensor>,
+        bias_name: &str,
+        cout: usize,
+        ks: usize,
+        dilation: usize,
+        pad: usize,
+        snake: Option<(&Rc<Tensor>, &Rc<Tensor>)>,
+    ) -> Result<Tensor> {
+        let bias = self.vector(bias_name, cout)?;
+        self.cl_conv_packed_bias(x, packed, &bias, cout, ks, dilation, pad, snake)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cl_conv_packed_bias(
+        &self,
+        x: &Tensor,
+        packed: &Rc<Tensor>,
+        bias: &Rc<Tensor>,
+        cout: usize,
+        ks: usize,
+        dilation: usize,
+        pad: usize,
+        snake: Option<(&Rc<Tensor>, &Rc<Tensor>)>,
+    ) -> Result<Tensor> {
+        let Device::Gpu(gpu) = self.device() else {
+            bail!("cl_conv is GPU-only");
+        };
+        let [t_in, cin] = x.shape();
+        let out = self.device().uninit([t_in, cout])?;
+        match snake {
+            Some((alpha, beta)) => crate::gpu_ops::conv1d_cl_snake(
+                gpu,
+                x.gpu_buffer()?,
+                packed.gpu_buffer()?,
+                bias.gpu_buffer()?,
+                alpha.gpu_buffer()?,
+                beta.gpu_buffer()?,
+                out.gpu_buffer()?,
+                cin,
+                cout,
+                ks,
+                dilation,
+                1,
+                pad,
+                t_in,
+                t_in,
+            ),
+            None => crate::gpu_ops::conv1d_cl(
+                gpu,
+                x.gpu_buffer()?,
+                packed.gpu_buffer()?,
+                bias.gpu_buffer()?,
+                out.gpu_buffer()?,
+                cin,
+                cout,
+                ks,
+                dilation,
+                1,
+                pad,
+                t_in,
+                t_in,
+            ),
+        }
+        Ok(out)
+    }
+}
+
+impl Codec {
     /// Walk the decoder once with dispatches dropped, so every weight (packed
     /// copies, expanded biases, snake tables) and pipeline is built now.
     ///
@@ -357,22 +615,109 @@ impl Codec {
         let Device::Gpu(gpu) = self.device() else {
             return Ok(());
         };
+        // Build the decode pipeline objects here, outside the synthesis timer.
+        // `pipeline()` only populates Gpu's cache; `no_record` keeps this from
+        // adding dispatches to the idle queue.
+        gpu.pipeline("gemm_64x64_f32", shaders::GEMM_64X64_F32, "main");
+        gpu.pipeline("conv1d_cl", shaders::CONV1D_CL_F32, "main");
+        gpu.pipeline("conv1d_cl_snake", shaders::CONV1D_CL_SNAKE_F32, "main");
+        if crate::gpu_ops::f16_enabled(gpu) {
+            gpu.pipeline(
+                "conv1d_cl_snake_f16_w",
+                shaders::CONV1D_CL_SNAKE_F16,
+                "main",
+            );
+        }
+        gpu.pipeline(
+            "gemm_64x64_snake_res",
+            shaders::GEMM_64X64_SNAKE_RES_F32,
+            "main",
+        );
+        if crate::gpu_ops::subgroup_enabled(gpu) {
+            gpu.pipeline(
+                "flash_attention_sg_f32",
+                shaders::FLASH_ATTENTION_SG_F32,
+                "main",
+            );
+        } else {
+            gpu.pipeline("flash_attention_f32", shaders::FLASH_ATTENTION_F32, "main");
+        }
         gpu.set_no_record(true);
+        gpu.begin_bulk_upload();
+        let cfg = &self.cfg;
+        // The CL decoder reads these under different keys than the CF warm walk
+        // above. Warm the exact tensors used by every decode so no weight is
+        // re-packed and re-uploaded inside the first real synthesis.
+        let warm = (|| -> Result<()> {
+            self.packed_conv1d(
+                "decoder.decoder.0.conv.weight",
+                cfg.decoder_dim,
+                cfg.latent_dim,
+                7,
+            )?;
+            self.packed_conv1d("decoder.decoder.6.conv.weight", 1, 96, 7)?;
+            let mut cin = cfg.decoder_dim;
+            for (index, rate) in cfg.upsample_rates.iter().enumerate() {
+                let prefix = format!("decoder.decoder.{}", index + 1);
+                let in_ch = cin;
+                let out_ch = cin / 2;
+                self.snake_vec4_tables(
+                    &format!("{prefix}.block.0.alpha"),
+                    &format!("{prefix}.block.0.beta"),
+                    in_ch,
+                )?;
+                self.packed_conv_transpose_phased_cl(
+                    &format!("{prefix}.block.1.conv.weight"),
+                    in_ch,
+                    out_ch,
+                    2 * rate,
+                    *rate,
+                )?;
+                self.packed_conv_transpose_phased_cl_bias(
+                    &format!("{prefix}.block.1.conv.bias"),
+                    out_ch,
+                    *rate,
+                )?;
+                cin = out_ch;
+                for (unit, _) in [(2usize, 1usize), (3, 3), (4, 9)] {
+                    let up = format!("{prefix}.block.{unit}");
+                    self.snake_vec4_tables(
+                        &format!("{up}.act1.alpha"),
+                        &format!("{up}.act1.beta"),
+                        cin,
+                    )?;
+                    self.packed_conv1d(&format!("{up}.conv1.conv.weight"), cin, cin, 7)?;
+                    self.snake_vec4_tables(
+                        &format!("{up}.act2.alpha"),
+                        &format!("{up}.act2.beta"),
+                        cin,
+                    )?;
+                    self.tensor(&format!("{up}.conv2.conv.weight"), [cin, cin])?;
+                }
+            }
+            self.snake_vec4_tables("decoder.decoder.5.alpha", "decoder.decoder.5.beta", cin)?;
+            Ok(())
+        })();
         let codes = vec![1u32; self.cfg.num_quantizers];
-        let walked = self.decoder(&codes, 1);
+        // Walk the same hybrid graph a real decode uses: CF upsample -> CL
+        // SEANet tail. The old CF `decoder` walk would also warm the unused
+        // `phased.*` SEANet weights, wasting ~90 MB of VRAM and load time.
+        let walked = self.decode_latent(&codes, 1);
         gpu.set_no_record(false);
-        gpu.sync();
+        gpu.end_bulk_upload();
+        if !gpu.in_bulk_upload() {
+            gpu.sync();
+        }
+        warm?;
         walked?;
         Ok(())
     }
 
     /// Same for the encoder half: a short silent signal walks every stage.
     ///
-    /// It used to end in `encode_codes`, which downloads the latents and runs the
-    /// host side of the quantiser - so warming read back the whole activation and
-    /// then threw the answer away. Warming now stops at the last convolution: it
-    /// builds the pipelines and uploads (or packs) every weight, which is all the
-    /// first real encode needs.
+    /// The walk follows the GPU's CL path (no transposes) all the way through
+    /// `encode_codes`, so the sixteen codebook tables, the RVQ kernel and every
+    /// pipeline are resident before the first real reference audio.
     pub fn warm_encoder(&self) -> Result<()> {
         let Device::Gpu(gpu) = self.device() else {
             return Ok(());
@@ -383,21 +728,16 @@ impl Codec {
         let walked = self
             .device()
             .tensor([1, samples.len()], &samples)
-            .and_then(|audio| self.seanet_encode(&audio))
-            .and_then(|encoded| {
-                let [channels, frames] = encoded.shape();
-                let mut time_major = self.device().zeros([frames, channels])?;
-                crate::ops::transpose(self.device(), &encoded, &mut time_major)?;
-                let transformed = self.encoder_transformer(&time_major)?;
-                let mut back = self
-                    .device()
-                    .zeros([transformed.shape()[1], transformed.shape()[0]])?;
-                crate::ops::transpose(self.device(), &transformed, &mut back)?;
-                self.encoder_downsample(&back).map(|_| ())
-            });
+            .and_then(|audio| audio.handle([samples.len(), 1]))
+            .and_then(|cl| self.seanet_encode_cl(&cl))
+            .and_then(|encoded| self.encoder_transformer(&encoded))
+            .and_then(|transformed| self.encoder_downsample_cl(&transformed))
+            .and_then(|down| self.encode_codes(&down).map(|_| ()));
         gpu.set_no_record(false);
         gpu.end_bulk_upload();
-        gpu.sync();
+        if !gpu.in_bulk_upload() {
+            gpu.sync();
+        }
         walked?;
         Ok(())
     }
@@ -424,6 +764,9 @@ impl Codec {
         mut trace: Option<&mut Vec<(String, Tensor)>>,
     ) -> Result<Tensor> {
         let cfg = &self.cfg;
+        if trace.is_none() && self.device().is_gpu() {
+            return self.seanet_impl_cl(upsampled);
+        }
         let mut h = causal_conv(
             self,
             upsampled,
@@ -627,6 +970,9 @@ impl Codec {
         // the convolution) is the lever that matters, not the layout.
         let pcm = self.seanet(&upsampled)?;
         if profile {
+            if let crate::device::Device::Gpu(gpu) = dev {
+                gpu.sync();
+            }
             eprintln!("    seanet {:.3}s", phase.elapsed().as_secs_f64());
         }
         Ok(pcm)

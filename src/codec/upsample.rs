@@ -26,15 +26,30 @@ impl Codec {
             // checkpoint-layout weight, so uploading it (and the zero tensor the
             // CPU path needs) before the branch was pure waste.
             let upsampled = if let crate::device::Device::Gpu(_) = dev {
-                self.conv_transpose_phased(&hidden, &format!("{prefix}.0.conv.weight"),
-                                           &format!("{prefix}.0.conv.bias"),
-                                           channels, *factor, *factor)?
+                self.conv_transpose_phased(
+                    &hidden,
+                    &format!("{prefix}.0.conv.weight"),
+                    &format!("{prefix}.0.conv.bias"),
+                    channels,
+                    *factor,
+                    *factor,
+                )?
             } else {
-                let weight = self.tensor(&format!("{prefix}.0.conv.weight"),
-                                         [channels, channels * factor])?;
+                let weight = self.tensor(
+                    &format!("{prefix}.0.conv.weight"),
+                    [channels, channels * factor],
+                )?;
                 let bias = self.vector(&format!("{prefix}.0.conv.bias"), channels)?;
                 let mut upsampled = dev.uninit([channels, frames * factor])?;
-                ops::conv_transpose1d(dev, &hidden, &weight, &bias, &mut upsampled, *factor, *factor)?;
+                ops::conv_transpose1d(
+                    dev,
+                    &hidden,
+                    &weight,
+                    &bias,
+                    &mut upsampled,
+                    *factor,
+                    *factor,
+                )?;
                 upsampled
             };
 

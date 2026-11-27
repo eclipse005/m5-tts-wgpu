@@ -149,3 +149,16 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
 "#;
     assert!(shaders::divergent_barriers(source).is_empty());
 }
+
+#[test]
+fn f32_to_f16_checked_accepts_finite_range_and_rejects_bad_values() {
+    let values = [0.0f32, 1.0, -2.5, 65504.0, -65504.0];
+    let bits = m5_tts_wgpu::gpu_ops::f32_to_f16_checked(&values).expect("valid f16 range");
+    assert_eq!(bits.len(), values.len());
+    for (bit, value) in bits.iter().zip(values) {
+        assert_eq!(half::f16::from_bits(*bit).to_f32(), value);
+    }
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 65505.0, -65505.0] {
+        assert!(m5_tts_wgpu::gpu_ops::f32_to_f16_checked(&[bad]).is_none());
+    }
+}

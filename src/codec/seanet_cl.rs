@@ -50,7 +50,10 @@ impl Codec {
         } else {
             cpu_ops::pack_conv_weights(&raw, shape.cout, shape.cin, shape.ks)
         };
-        let tensor = Rc::new(self.dev.tensor([shape.ks * shape.cin, shape.cout], &packed)?);
+        let tensor = Rc::new(
+            self.dev
+                .tensor([shape.ks * shape.cin, shape.cout], &packed)?,
+        );
         self.cache_ref().borrow_mut().insert(key, tensor.clone());
         Ok(tensor)
     }
@@ -67,9 +70,19 @@ impl Codec {
         let mut out = self.dev.zeros([t_out, shape.cout])?;
         match self.device() {
             crate::device::Device::Cpu => cpu_ops::conv1d_channels_last(
-                x.cpu_slice()?, weight.cpu_slice()?, bias.cpu_slice()?, out.cpu_slice_mut()?,
-                shape.cin, shape.cout, shape.ks, shape.dilation, shape.stride, shape.pad(),
-                t_in, t_out),
+                x.cpu_slice()?,
+                weight.cpu_slice()?,
+                bias.cpu_slice()?,
+                out.cpu_slice_mut()?,
+                shape.cin,
+                shape.cout,
+                shape.ks,
+                shape.dilation,
+                shape.stride,
+                shape.pad(),
+                t_in,
+                t_out,
+            ),
             _ => anyhow::bail!("channels-last conv is CPU-only for now"),
         }
         Ok(out)
@@ -87,8 +100,16 @@ impl Codec {
         let mut out = self.dev.zeros([t_out, shape.cout])?;
         match self.device() {
             crate::device::Device::Cpu => cpu_ops::conv_transpose1d_channels_last(
-                x.cpu_slice()?, weight.cpu_slice()?, bias.cpu_slice()?, out.cpu_slice_mut()?,
-                shape.cin, shape.cout, shape.ks, shape.stride, t_in),
+                x.cpu_slice()?,
+                weight.cpu_slice()?,
+                bias.cpu_slice()?,
+                out.cpu_slice_mut()?,
+                shape.cin,
+                shape.cout,
+                shape.ks,
+                shape.stride,
+                t_in,
+            ),
             _ => anyhow::bail!("channels-last transposed conv is CPU-only for now"),
         }
         Ok(out)
@@ -102,7 +123,11 @@ impl Codec {
         let mut out = self.device().copy(x)?;
         match self.device() {
             crate::device::Device::Cpu => cpu_ops::snake_beta_channels_last(
-                out.cpu_slice_mut()?, alpha.cpu_slice()?, beta.cpu_slice()?, channels),
+                out.cpu_slice_mut()?,
+                alpha.cpu_slice()?,
+                beta.cpu_slice()?,
+                channels,
+            ),
             _ => anyhow::bail!("channels-last snake is CPU-only for now"),
         }
         Ok(out)
@@ -112,13 +137,29 @@ impl Codec {
     fn residual_unit_cl(&self, x: &Tensor, prefix: &str, dilation: usize) -> Result<Tensor> {
         let channels = x.shape()[1];
         let act1 = self.snake_cl(x, &format!("{prefix}.act1"))?;
-        let h = self.conv_cl(&act1, &format!("{prefix}.conv1.conv.weight"), ConvShape {
-            cin: channels, cout: channels, ks: 7, dilation, stride: 1,
-        })?;
+        let h = self.conv_cl(
+            &act1,
+            &format!("{prefix}.conv1.conv.weight"),
+            ConvShape {
+                cin: channels,
+                cout: channels,
+                ks: 7,
+                dilation,
+                stride: 1,
+            },
+        )?;
         let act2 = self.snake_cl(&h, &format!("{prefix}.act2"))?;
-        let out = self.conv_cl(&act2, &format!("{prefix}.conv2.conv.weight"), ConvShape {
-            cin: channels, cout: channels, ks: 1, dilation: 1, stride: 1,
-        })?;
+        let out = self.conv_cl(
+            &act2,
+            &format!("{prefix}.conv2.conv.weight"),
+            ConvShape {
+                cin: channels,
+                cout: channels,
+                ks: 1,
+                dilation: 1,
+                stride: 1,
+            },
+        )?;
         let dev = self.device();
         let mut sum = dev.zeros(x.shape())?;
         crate::ops::add(dev, &out, x, &mut sum)?;
@@ -131,9 +172,17 @@ impl Codec {
         let cout = cin / 2;
         let act = self.snake_cl(x, &format!("{prefix}.block.0"))?;
         let ks = 2 * upsample_rate;
-        let mut h = self.conv_transpose_cl(&act, &format!("{prefix}.block.1.conv.weight"), ConvShape {
-            cin, cout, ks, dilation: 1, stride: upsample_rate,
-        })?;
+        let mut h = self.conv_transpose_cl(
+            &act,
+            &format!("{prefix}.block.1.conv.weight"),
+            ConvShape {
+                cin,
+                cout,
+                ks,
+                dilation: 1,
+                stride: upsample_rate,
+            },
+        )?;
         for (unit, dilation) in [(2usize, 1usize), (3, 3), (4, 9)] {
             h = self.residual_unit_cl(&h, &format!("{prefix}.block.{unit}"), dilation)?;
         }
@@ -143,9 +192,17 @@ impl Codec {
     /// Full SEANet tail on channels-last activations, `[t, latent]` -> `[samples, 1]`.
     pub fn seanet_cl(&self, upsampled: &Tensor) -> Result<Tensor> {
         let cfg = &self.cfg;
-        let mut h = self.conv_cl(upsampled, "decoder.decoder.0.conv.weight", ConvShape {
-            cin: cfg.latent_dim, cout: cfg.decoder_dim, ks: 7, dilation: 1, stride: 1,
-        })?;
+        let mut h = self.conv_cl(
+            upsampled,
+            "decoder.decoder.0.conv.weight",
+            ConvShape {
+                cin: cfg.latent_dim,
+                cout: cfg.decoder_dim,
+                ks: 7,
+                dilation: 1,
+                stride: 1,
+            },
+        )?;
         for (index, rate) in cfg.upsample_rates.iter().enumerate() {
             let prefix = format!("decoder.decoder.{}", index + 1);
             h = self.decoder_block_cl(&h, &prefix, *rate)?;
@@ -153,8 +210,16 @@ impl Codec {
         let channels = h.shape()[1];
         let h = self.snake_cl(&h, "decoder.decoder.5")?;
         let _ = channels;
-        self.conv_cl(&h, "decoder.decoder.6.conv.weight", ConvShape {
-            cin: h.shape()[1], cout: 1, ks: 7, dilation: 1, stride: 1,
-        })
+        self.conv_cl(
+            &h,
+            "decoder.decoder.6.conv.weight",
+            ConvShape {
+                cin: h.shape()[1],
+                cout: 1,
+                ks: 7,
+                dilation: 1,
+                stride: 1,
+            },
+        )
     }
 }

@@ -255,15 +255,31 @@ impl Pipeline {
         lap("prepare", &mut phase);
         let dev = self.codec.device();
         let audio = dev.tensor([1, samples.len()], &samples)?;
-        let seanet = self.codec.seanet_encode(&audio)?;
+        let latent = if matches!(dev, Device::Gpu(_)) {
+            // Reference audio is mono, so `[1,T]` and `[T,1]` are the same bytes.
+            // Start the channels-last encoder graph directly; the CF wrappers
+            // would transpose every stage back and forth.
+            let cl = audio.handle([samples.len(), 1])?;
+            self.codec.seanet_encode_cl(&cl)?
+        } else {
+            self.codec.seanet_encode(&audio)?
+        };
         lap("seanet_encode", &mut phase);
-        let mut time_major = dev.uninit([seanet.shape()[1], seanet.shape()[0]])?;
-        crate::ops::transpose(dev, &seanet, &mut time_major)?;
-        let transformed = self.codec.encoder_transformer(&time_major)?;
+        let transformed = if matches!(dev, Device::Gpu(_)) {
+            self.codec.encoder_transformer(&latent)?
+        } else {
+            let mut time_major = dev.uninit([latent.shape()[1], latent.shape()[0]])?;
+            crate::ops::transpose(dev, &latent, &mut time_major)?;
+            self.codec.encoder_transformer(&time_major)?
+        };
         lap("transformer", &mut phase);
-        let mut channels = dev.uninit([transformed.shape()[1], transformed.shape()[0]])?;
-        crate::ops::transpose(dev, &transformed, &mut channels)?;
-        let downsampled = self.codec.encoder_downsample(&channels)?;
+        let downsampled = if matches!(dev, Device::Gpu(_)) {
+            self.codec.encoder_downsample_cl(&transformed)?
+        } else {
+            let mut channels = dev.uninit([transformed.shape()[1], transformed.shape()[0]])?;
+            crate::ops::transpose(dev, &transformed, &mut channels)?;
+            self.codec.encoder_downsample(&channels)?
+        };
         lap("downsample", &mut phase);
         let codes = self.codec.encode_codes(&downsampled)?;
         lap("quantise", &mut phase);

@@ -68,6 +68,28 @@ impl Device {
         }
     }
 
+    /// Allocate a storage buffer from raw little-endian 16-bit weight bits.
+    ///
+    /// Native F16 kernels view this as `array<vec4<f16>>` / `array<f16>`; the
+    /// tensor shape stays the F32 logical shape for cache bookkeeping.
+    pub fn tensor_f16(&self, shape: [usize; 2], bits: &[u16]) -> Result<Tensor> {
+        let len = shape[0] * shape[1];
+        if bits.len() != len {
+            bail!("tensor_f16 {:?} needs {} values, got {}", shape, len, bits.len());
+        }
+        Ok(match self {
+            Device::Cpu => bail!("tensor_f16 is GPU-only"),
+            Device::Gpu(gpu) => Tensor::Gpu(
+                GpuBuffer {
+                    raw: gpu.upload_u16("tensor-f16", bits),
+                    gpu: Rc::clone(gpu),
+                    owned: false,
+                },
+                shape,
+            ),
+        })
+    }
+
     /// Allocate a tensor with the given 2-D shape and copy `data` in.
     pub fn tensor(&self, shape: [usize; 2], data: &[f32]) -> Result<Tensor> {
         if data.len() != shape[0] * shape[1] {

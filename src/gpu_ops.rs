@@ -19,6 +19,30 @@ pub fn warp32_subgroup_enabled(gpu: &Gpu) -> bool {
     subgroup_enabled(gpu) && gpu.caps().subgroup_tier == crate::gpu::SubgroupTier::Warp32
 }
 
+/// Whether this adapter can run native `enable f16;` kernels.
+///
+/// `M5_NO_F16` is an A/B/testing escape hatch only; `has_f16` is never used as
+/// a proxy for subgroup support, SM count, tile size or any other capability.
+pub fn f16_enabled(gpu: &Gpu) -> bool {
+    gpu.caps().has_f16 && std::env::var_os("M5_NO_F16").is_none()
+}
+
+/// Convert a checked F32 weight blob to native F16 bits.
+///
+/// Returns `None` rather than saturating when a value is non-finite or outside
+/// F16's finite range; callers must fall back to their F32 kernel.
+pub fn f32_to_f16_checked(data: &[f32]) -> Option<Vec<u16>> {
+    data.iter()
+        .map(|value| {
+            if value.is_finite() && value.abs() <= 65504.0 {
+                Some(half::f16::from_f32(*value).to_bits())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Workgroup grid for a flat kernel: x is capped at 65535, y carries the rest
 /// (a single x dimension overflows on the last SEANet block, 18M elements).
 fn grid(total: usize) -> (u32, u32, u32) {
@@ -46,32 +70,43 @@ pub fn linear(
     // Vulkan buffer per call (~90 per depth frame).
     let zero = gpu.dummy_bias();
     let b = bias.unwrap_or(&zero);
-    // A register-blocked 64x64 tile was implemented and measured *slower* here
-    // (44 vs 86 GFLOP/s at 2048^3; see examples/gpu_probe.rs for the card's
-    // dispatch and GEMV cost). On this P104-100 a dispatch costs ~20 us and a
-    // 512x512 GEMV 88 us, so the kernel schedule is not what limits us.
     if m == 1 {
-        // One warp per output row: the tiled kernel would compute 16 rows and use 1.
-        gpu.dispatch_params(
-            "gemv_f32",
-            shaders::GEMV_F32,
-            "main",
-            &[(0, x), (1, w), (2, b), (3, y)],
-            &params,
-            (n.div_ceil(8) as u32, 1, 1),
-        );
+        if k.is_multiple_of(4) {
+            let shader = if warp32_subgroup_enabled(gpu) {
+                shaders::GEMV_VEC4_F32_SG
+            } else {
+                shaders::GEMV_VEC4_F32
+            };
+            gpu.dispatch_params(
+                "gemv_vec4_f32",
+                shader,
+                "main",
+                &[(0, x), (1, w), (2, b), (3, y)],
+                &params,
+                (n.div_ceil(8) as u32, 1, 1),
+            );
+        } else {
+            // One warp per output row: the tiled kernel would compute 16 rows
+            // and use 1. The scalar kernel also handles non-vec4 K widths.
+            gpu.dispatch_params(
+                "gemv_f32",
+                shaders::GEMV_F32,
+                "main",
+                &[(0, x), (1, w), (2, b), (3, y)],
+                &params,
+                (n.div_ceil(8) as u32, 1, 1),
+            );
+        }
         return;
     }
-    if m <= 8 {
-        // A few rows (the depth decoder's two-token prefill): the 16x16 tile would
-        // compute 16 rows' worth of FMAs every frame. Same accumulation order.
+    if m >= 2 && k.is_multiple_of(4) {
         gpu.dispatch_params(
-            "linear_row_f32",
-            shaders::LINEAR_ROW_F32,
+            "gemm_64x64_f32",
+            shaders::GEMM_64X64_F32,
             "main",
             &[(0, x), (1, w), (2, b), (3, y)],
             &params,
-            grid(m * n),
+            (m.div_ceil(64) as u32, n.div_ceil(64) as u32, 1),
         );
         return;
     }
@@ -82,6 +117,87 @@ pub fn linear(
         &[(0, x), (1, w), (2, b), (3, y)],
         &params,
         (m.div_ceil(16) as u32, n.div_ceil(16) as u32, 1),
+    );
+}
+
+/// F16-weight GEMM (`m >= 16`, `k % 4 == 0`).
+///
+/// Weight buffer holds native f16 vec4s; activations/bias/accumulators stay f32.
+pub fn linear_f16_w(
+    gpu: &Gpu,
+    x: &Buffer,
+    w: &Buffer,
+    bias: Option<&Buffer>,
+    y: &Buffer,
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    let params = gpu.params_u32(&[m as u32, n as u32, k as u32, bias.is_some() as u32]);
+    let zero = gpu.dummy_bias();
+    let b = bias.unwrap_or(&zero);
+    gpu.dispatch_params(
+        "gemm_64x64_f16_w",
+        shaders::GEMM_64X64_F16,
+        "main",
+        &[(0, x), (1, w), (2, b), (3, y)],
+        &params,
+        (m.div_ceil(64) as u32, n.div_ceil(64) as u32, 1),
+    );
+}
+
+/// FlashAttention with native-F16 K/V and F32 online softmax state.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_f16(
+    gpu: &Gpu,
+    q: &Buffer,
+    k: &Buffer,
+    v: &Buffer,
+    out: &Buffer,
+    frames: usize,
+    heads: usize,
+    head_dim: usize,
+    window: usize,
+    kv_heads: usize,
+) {
+    let params = gpu.params_u32(&[
+        frames as u32,
+        heads as u32,
+        head_dim as u32,
+        window as u32,
+        kv_heads as u32,
+    ]);
+    gpu.dispatch_params(
+        "flash_attention_f16",
+        shaders::FLASH_ATTENTION_F16,
+        "main",
+        &[(0, q), (1, k), (2, v), (3, out)],
+        &params,
+        ((frames * heads) as u32, 1, 1),
+    );
+}
+
+/// F16-weight GEMV launcher (`m == 1`, `k % 4 == 0`).
+pub fn gemv_f16_w(
+    gpu: &Gpu,
+    x: &Buffer,
+    w: &Buffer,
+    bias: Option<&Buffer>,
+    y: &Buffer,
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    let params = gpu.params_u32(&[m as u32, n as u32, k as u32, bias.is_some() as u32]);
+    let zero = gpu.dummy_bias();
+    let b = bias.unwrap_or(&zero);
+    gpu.dispatch_params(
+        "gemv_f16_w",
+        shaders::GEMV_F16_W,
+        "main",
+        &[(0, x), (1, w), (2, b), (3, y)],
+        &params,
+        (n.div_ceil(8) as u32, 1, 1),
     );
 }
 
@@ -186,6 +302,38 @@ pub fn gather_sum(
         &[(0, codes), (1, tables), (2, usage), (3, out)],
         &params,
         grid(dim * frames),
+    );
+}
+
+/// One RVQ layer: lowest-index argmin and in-place residual subtraction.
+#[allow(clippy::too_many_arguments)]
+pub fn rvq_argmin_sub(
+    gpu: &Gpu,
+    dots: &Buffer,
+    norm2: &Buffer,
+    table: &Buffer,
+    residual: &Buffer,
+    codes: &Buffer,
+    frames: usize,
+    dim: usize,
+    codebook_size: usize,
+    cb_index: usize,
+    num_quantizers: usize,
+) {
+    let params = gpu.params_u32(&[
+        frames as u32,
+        dim as u32,
+        codebook_size as u32,
+        cb_index as u32,
+        num_quantizers as u32,
+    ]);
+    gpu.dispatch_params(
+        "rvq_argmin_sub",
+        shaders::RVQ_ARGMIN_SUB_F32,
+        "main",
+        &[(0, dots), (1, norm2), (2, table), (3, residual), (4, codes)],
+        &params,
+        (frames as u32, 1, 1),
     );
 }
 
@@ -324,9 +472,16 @@ pub fn attention(
         window as u32,
         0,
     ]);
+    let (key, shader) = if head_dim == 64 && subgroup_enabled(gpu) {
+        ("flash_attention_sg_f32", shaders::FLASH_ATTENTION_SG_F32)
+    } else if head_dim == 64 {
+        ("flash_attention_f32", shaders::FLASH_ATTENTION_F32)
+    } else {
+        ("attention_f32", shaders::ATTENTION_F32)
+    };
     gpu.dispatch_params(
-        "attention_f32",
-        shaders::ATTENTION_F32,
+        key,
+        shader,
         "main",
         &[(0, q), (1, k), (2, v), (3, out)],
         &params,
@@ -357,9 +512,16 @@ pub fn attention_compact_gqa(
         window as u32,
         kv_heads as u32,
     ]);
+    let (key, shader) = if head_dim == 64 && subgroup_enabled(gpu) {
+        ("flash_attention_sg_f32", shaders::FLASH_ATTENTION_SG_F32)
+    } else if head_dim == 64 {
+        ("flash_attention_f32", shaders::FLASH_ATTENTION_F32)
+    } else {
+        ("attention_f32", shaders::ATTENTION_F32)
+    };
     gpu.dispatch_params(
-        "attention_f32",
-        shaders::ATTENTION_F32,
+        key,
+        shader,
         "main",
         &[(0, q), (1, k), (2, v), (3, out)],
         &params,
@@ -1606,6 +1768,27 @@ pub fn replicate_pad(
     );
 }
 
+/// Replicate-pad a channels-last `[time, channels]` tensor.
+pub fn replicate_pad_cl(
+    gpu: &Gpu,
+    x: &Buffer,
+    y: &Buffer,
+    time: usize,
+    channels: usize,
+    pad: usize,
+    tail: usize,
+) {
+    let params = gpu.params_u32(&[time as u32, channels as u32, pad as u32, tail as u32]);
+    gpu.dispatch_params(
+        "replicate_pad_cl_f32",
+        shaders::REPLICATE_PAD_CL_F32,
+        "main",
+        &[(0, x), (1, y)],
+        &params,
+        grid((time + pad + tail) * channels),
+    );
+}
+
 /// Register-blocked channels-last conv (8x8 per thread). Same contract as
 /// `conv1d_cl`; dispatched by the codec for stride <= 2 shapes.
 #[allow(clippy::too_many_arguments)]
@@ -1636,12 +1819,126 @@ pub fn conv1d_reg8(
     ]);
     let groups = (t_out.div_ceil(64) as u32, cout.div_ceil(64) as u32, 1);
     gpu.dispatch_params(
-        "conv1d_reg8",
-        shaders::CONV1D_REG8_F32,
+        "conv1d_cl",
+        shaders::CONV1D_CL_F32,
         "main",
         &[(0, x), (1, w), (2, bias), (3, y)],
         &params,
         groups,
+    );
+}
+
+/// Channels-last causal conv with SnakeBeta fused into the staging loader.
+#[allow(clippy::too_many_arguments)]
+pub fn conv1d_cl_snake(
+    gpu: &Gpu,
+    x: &Buffer,
+    w: &Buffer,
+    bias: &Buffer,
+    alpha: &Buffer,
+    beta: &Buffer,
+    y: &Buffer,
+    cin: usize,
+    cout: usize,
+    ks: usize,
+    dilation: usize,
+    stride: usize,
+    pad: usize,
+    t_in: usize,
+    t_out: usize,
+) {
+    let params = gpu.params_u32(&[
+        cin as u32,
+        cout as u32,
+        ks as u32,
+        dilation as u32,
+        stride as u32,
+        pad as u32,
+        t_in as u32,
+        t_out as u32,
+    ]);
+    let groups = (t_out.div_ceil(64) as u32, cout.div_ceil(64) as u32, 1);
+    gpu.dispatch_params(
+        "conv1d_cl_snake",
+        shaders::CONV1D_CL_SNAKE_F32,
+        "main",
+        &[(0, x), (1, w), (2, bias), (3, alpha), (4, beta), (5, y)],
+        &params,
+        groups,
+    );
+}
+
+/// Channels-last causal conv with F16 weights (optionally fused SnakeBeta).
+pub fn conv1d_cl_snake_f16_w(
+    gpu: &Gpu,
+    x: &Buffer,
+    w: &Buffer,
+    bias: &Buffer,
+    alpha: &Buffer,
+    beta: &Buffer,
+    y: &Buffer,
+    cin: usize,
+    cout: usize,
+    ks: usize,
+    dilation: usize,
+    stride: usize,
+    pad: usize,
+    t_in: usize,
+    t_out: usize,
+    snake: bool,
+) {
+    let params = gpu.params_u32(&[
+        cin as u32,
+        cout as u32,
+        ks as u32,
+        dilation as u32,
+        stride as u32,
+        pad as u32,
+        t_in as u32,
+        t_out as u32,
+        snake as u32,
+    ]);
+    let groups = (t_out.div_ceil(64) as u32, cout.div_ceil(64) as u32, 1);
+    gpu.dispatch_params(
+        "conv1d_cl_snake_f16_w",
+        shaders::CONV1D_CL_SNAKE_F16,
+        "main",
+        &[(0, x), (1, w), (2, bias), (3, alpha), (4, beta), (5, y)],
+        &params,
+        groups,
+    );
+}
+
+/// Fused SnakeBeta -> 1x1 GEMM -> bias -> residual, `[m,k] x [n,k]^T`.
+pub fn gemm_64x64_snake_res(
+    gpu: &Gpu,
+    x: &Buffer,
+    w: &Buffer,
+    bias: &Buffer,
+    alpha: &Buffer,
+    beta: &Buffer,
+    res: &Buffer,
+    y: &Buffer,
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    let params = gpu.params_u32(&[m as u32, n as u32, k as u32, 1]);
+    gpu.dispatch_params(
+        "gemm_64x64_snake_res",
+        shaders::GEMM_64X64_SNAKE_RES_F32,
+        "main",
+        &[
+            (0, x),
+            (1, w),
+            (2, bias),
+            (3, alpha),
+            (4, beta),
+            (5, res),
+            (6, y),
+        ],
+        &params,
+        (m.div_ceil(64) as u32, n.div_ceil(64) as u32, 1),
     );
 }
 
@@ -1922,6 +2219,11 @@ fn qkv_attend_reference(
 }
 
 /// n-head repeat for the compact-GQA self-check (f64-free, exact copy).
+/// Exact host twin of the WGSL `start = select(0, qpos+1-window, qpos+1>window)`.
+fn select_start(row_plus_one: usize, window: usize) -> usize {
+    row_plus_one.saturating_sub(window)
+}
+
 fn cpu_ops_lite_repeat(x: &[f32], y: &mut [f32], frames: usize, heads: usize, head_dim: usize) {
     let kv_heads = heads / 4;
     let group = heads / kv_heads;
@@ -2082,6 +2384,213 @@ pub fn self_check(gpu: &Gpu) -> CheckReport {
         report.record(
             &format!("linear (m={m}, n={n}, k={k})"),
             expect_close("linear", &got, &want),
+        );
+    }
+
+    // ---- tiled GEMM (coalesced vec4 loads) and multi-row GEMV -------------
+    for (m, n, k, with_bias) in [
+        (17usize, 73usize, 132usize, true),
+        (17, 73, 132, false),
+        (98, 512, 512, true),
+        (98, 512, 512, false),
+        (512, 96, 96, true),
+        (5, 512, 512, true),
+    ] {
+        let x = rng.vec(m * k);
+        let w = rng.vec(n * k);
+        let bias = rng.vec(n);
+        let xb = gpu.upload("check.tile.x", &x);
+        let wb = gpu.upload("check.tile.w", &w);
+        let bb = gpu.upload("check.tile.b", &bias);
+        let yb = gpu.empty("check.tile.y", m * n);
+        let bias_ref = if with_bias {
+            Some(bias.as_slice())
+        } else {
+            None
+        };
+        linear(
+            gpu,
+            &xb,
+            &wb,
+            if with_bias { Some(&bb) } else { None },
+            &yb,
+            m,
+            n,
+            k,
+        );
+        let got = gpu.download(&yb, m * n);
+        let mut want = vec![0.0f32; m * n];
+        crate::cpu_ops::linear(&x, &w, bias_ref, &mut want, (m, n, k));
+        report.record(
+            &format!("linear tile (m={m}, n={n}, k={k}, bias={with_bias})"),
+            expect_close("linear tile", &got, &want),
+        );
+    }
+
+    // ---- RVQ argmin + residual subtraction (exact token match) -----------
+    {
+        let (frames, dim, cb, layers) = (5usize, 16usize, 32usize, 2usize);
+        let residual0 = rng.vec(frames * dim);
+        let mut tables = Vec::new();
+        for _ in 0..layers {
+            let t = rng.vec(cb * dim);
+            let n: Vec<f32> = t
+                .chunks_exact(dim)
+                .map(|e| e.iter().map(|v| v * v).sum())
+                .collect();
+            let tb = gpu.upload("check.rvq.table", &t);
+            let nb = gpu.upload("check.rvq.norm2", &n);
+            tables.push((tb, nb, t));
+        }
+        let codes = gpu.upload_u32("check.rvq.codes", &vec![0u32; frames * layers]);
+        let mut host = residual0.clone();
+        for (l, (tb, nb, t)) in tables.iter().enumerate() {
+            let dots: Vec<f32> = (0..frames)
+                .flat_map(|f| {
+                    let row = &host[f * dim..(f + 1) * dim];
+                    (0..cb).map(move |j| (0..dim).map(|d| row[d] * t[j * dim + d]).sum::<f32>())
+                })
+                .collect();
+            let db = gpu.upload("check.rvq.dots", &dots);
+            let rb = gpu.upload("check.rvq.res", &host);
+            rvq_argmin_sub(gpu, &db, nb, tb, &rb, &codes, frames, dim, cb, l, layers);
+            gpu.sync();
+            host = gpu.download(&rb, frames * dim);
+        }
+        let got = gpu.download_u32(&codes, frames * layers);
+        // Exact squared-distance reference with strict lowest-index tie-break.
+        let mut want = vec![0u32; frames * layers];
+        let mut ref_res = residual0.clone();
+        for l in 0..layers {
+            for f in 0..frames {
+                let (mut best, mut bd) = (0usize, f64::INFINITY);
+                for j in 0..cb {
+                    let d: f64 = (0..dim)
+                        .map(|k| {
+                            let x = ref_res[f * dim + k] as f64 - tables[l].2[j * dim + k] as f64;
+                            x * x
+                        })
+                        .sum();
+                    if d < bd {
+                        bd = d;
+                        best = j;
+                    }
+                }
+                want[f * layers + l] = best as u32;
+                for k in 0..dim {
+                    ref_res[f * dim + k] -= tables[l].2[best * dim + k];
+                }
+            }
+        }
+        let exact = got == want;
+        let max_diff = host
+            .iter()
+            .zip(&ref_res)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        report.record(
+            "rvq_argmin_sub (exact tokens + residual)",
+            if exact && max_diff < 1e-4 {
+                Ok(format!("tokens exact, max residual err {max_diff:.2e}"))
+            } else {
+                Err(format!(
+                    "tokens {:?} vs {:?}, residual err {max_diff:.2e}",
+                    got, want
+                ))
+            },
+        );
+    }
+
+    // ---- channels-last conv (plain / fused SnakeBeta) and fused residual GEMM
+    for (ks, dilation, cout) in [
+        (1usize, 1usize, 96usize),
+        (3, 1, 96),
+        (7, 1, 96),
+        (7, 3, 96),
+        (7, 9, 96),
+        (7, 1, 1),
+    ] {
+        let (t, cin, pad) = (48usize, 32usize, (ks - 1) * dilation);
+        let x = rng.vec(t * cin);
+        let raw_w = rng.vec(cout * cin * ks);
+        let w = crate::cpu_ops::pack_conv_weights(&raw_w, cout, cin, ks);
+        let bias = rng.vec(cout);
+        let xb = gpu.upload("check.clconv.x", &x);
+        let wb = gpu.upload("check.clconv.w", &w);
+        let bb = gpu.upload("check.clconv.b", &bias);
+        let yb = gpu.empty("check.clconv.y", t * cout);
+        conv1d_cl(
+            gpu, &xb, &wb, &bb, &yb, cin, cout, ks, dilation, 1, pad, t, t,
+        );
+        let got = gpu.download(&yb, t * cout);
+        let mut want = vec![0.0f32; t * cout];
+        crate::cpu_ops::conv1d_channels_last(
+            &x, &w, &bias, &mut want, cin, cout, ks, dilation, 1, pad, t, t,
+        );
+        report.record(
+            &format!("conv1d_cl (ks={ks}, d={dilation}, cout={cout})"),
+            expect_close("conv1d_cl", &got, &want),
+        );
+
+        if ks != 1 {
+            let alpha = rng.vec(cin);
+            let beta = rng.positive(cin, 0.5);
+            let ea: Vec<f32> = alpha.iter().map(|v| v.exp()).collect();
+            let eb: Vec<f32> = beta.iter().map(|v| v.exp() + 1e-9).collect();
+            let mut snaked = x.clone();
+            crate::cpu_ops::snake_beta_channels_last(&mut snaked, &alpha, &beta, cin);
+            let mut want = vec![0.0f32; t * cout];
+            crate::cpu_ops::conv1d_channels_last(
+                &snaked, &w, &bias, &mut want, cin, cout, ks, dilation, 1, pad, t, t,
+            );
+            let ab = gpu.upload("check.clconv.a", &ea);
+            let eb = gpu.upload("check.clconv.e", &eb);
+            let yb = gpu.empty("check.clconv.snake.y", t * cout);
+            conv1d_cl_snake(
+                gpu, &xb, &wb, &bb, &ab, &eb, &yb, cin, cout, ks, dilation, 1, pad, t, t,
+            );
+            let got = gpu.download(&yb, t * cout);
+            report.record(
+                &format!("conv1d_cl_snake (ks={ks}, d={dilation}, cout={cout})"),
+                expect_close("conv1d_cl_snake", &got, &want),
+            );
+        }
+    }
+    {
+        let (m, n, k) = (70usize, 70usize, 32usize);
+        let x = rng.vec(m * k);
+        let w = rng.vec(n * k);
+        let bias = rng.vec(n);
+        let alpha = rng.vec(k);
+        let beta = rng.positive(k, 0.5);
+        let res = rng.vec(m * n);
+        let xb = gpu.upload("check.gsr.x", &x);
+        let wb = gpu.upload("check.gsr.w", &w);
+        let bb = gpu.upload("check.gsr.b", &bias);
+        let ab = gpu.upload("check.gsr.a", &alpha);
+        let eb = gpu.upload("check.gsr.e", &beta);
+        let rb = gpu.upload("check.gsr.r", &res);
+        let yb = gpu.empty("check.gsr.y", m * n);
+        gemm_64x64_snake_res(gpu, &xb, &wb, &bb, &ab, &eb, &rb, &yb, m, n, k);
+        let got = gpu.download(&yb, m * n);
+        let mut want = vec![0.0f64; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f64;
+                for d in 0..k {
+                    let xv = x[r * k + d] as f64;
+                    let av = alpha[d] as f64;
+                    let bv = beta[d] as f64;
+                    let sn = (xv * av).sin();
+                    acc += (xv + sn * sn / bv) * w[c * k + d] as f64;
+                }
+                want[r * n + c] = acc + bias[c] as f64 + res[r * n + c] as f64;
+            }
+        }
+        let want: Vec<f32> = want.into_iter().map(|v| v as f32).collect();
+        report.record(
+            "gemm_64x64_snake_res (70x70x32)",
+            expect_close("gemm_snake_res", &got, &want),
         );
     }
 
@@ -3028,6 +3537,124 @@ pub fn self_check(gpu: &Gpu) -> CheckReport {
                 &bsd_want,
             ),
         );
+    }
+
+    // ---- 3C: native-F16 launchers are constructible on F16 adapters ------
+    if f16_enabled(gpu) {
+        let (m, n, k) = (64usize, 64usize, 64usize);
+        let x = rng.vec(m * k);
+        let w = rng.vec(n * k);
+        let bits = f32_to_f16_checked(&w).expect("self-check weights fit f16");
+        let xb = gpu.upload("check.f16.x", &x);
+        let wb = gpu.upload_u16("check.f16.w", &bits);
+        let bb = gpu.dummy_bias();
+        let yb = gpu.empty("check.f16.y", m * n);
+        linear_f16_w(gpu, &xb, &wb, Some(&bb), &yb, m, n, k);
+        report.record("linear_f16_w dispatch", Ok("queued".to_string()));
+        let x1 = rng.vec(k);
+        let x1b = gpu.upload("check.f16.gemv.x", &x1);
+        let y1b = gpu.empty("check.f16.gemv.y", n);
+        gemv_f16_w(gpu, &x1b, &wb, None, &y1b, 1, n, k);
+        report.record("gemv_f16_w dispatch", Ok("queued".to_string()));
+        let (frames, heads, head_dim) = (8usize, 2usize, 64usize);
+        let qdim = frames * heads * head_dim;
+        let q = rng.vec(qdim);
+        let qb = gpu.upload("check.f16.att.q", &q);
+        let kb = gpu.upload_u16("check.f16.att.k", &bits[..qdim.min(bits.len())]);
+        let vb = gpu.upload_u16("check.f16.att.v", &bits[..qdim.min(bits.len())]);
+        let ob = gpu.empty("check.f16.att.out", qdim);
+        flash_attention_f16(gpu, &qb, &kb, &vb, &ob, frames, heads, head_dim, 8, 0);
+        report.record("flash_attention_f16 dispatch", Ok("queued".to_string()));
+    }
+
+    // ---- 3B.2: tiled online-softmax attention vs f64 CPU reference -------
+    for (name, shader) in [
+        ("FLASH_ATTENTION_F32", shaders::FLASH_ATTENTION_F32),
+        ("FLASH_ATTENTION_SG_F32", shaders::FLASH_ATTENTION_SG_F32),
+    ] {
+        let scenarios = [
+            (128usize, 2usize, 64usize, 0usize, 128u32), // causal, full window
+            (300, 2, 64, 0, 250u32),                     // sliding window 250 at T=300
+            (96, 8, 64, 2, 96u32),                       // compact GQA, full window
+        ];
+        for (frames, heads, head_dim, kv_heads, window) in scenarios {
+            let q_dim = heads * head_dim;
+            let kv_dim = if kv_heads == 0 {
+                q_dim
+            } else {
+                kv_heads * head_dim
+            };
+            let q = rng.vec(frames * q_dim);
+            let k = rng.vec(frames * kv_dim);
+            let v = rng.vec(frames * kv_dim);
+            let qb = gpu.upload("check.flash.q", &q);
+            let kb = gpu.upload("check.flash.k", &k);
+            let vb = gpu.upload("check.flash.v", &v);
+            let outb = gpu.empty("check.flash.out", frames * q_dim);
+            let params = gpu.params_u32(&[
+                frames as u32,
+                heads as u32,
+                head_dim as u32,
+                window,
+                kv_heads as u32,
+            ]);
+            gpu.dispatch_params(
+                name,
+                shader,
+                "main",
+                &[(0, &qb), (1, &kb), (2, &vb), (3, &outb)],
+                &params,
+                ((frames * heads) as u32, 1, 1),
+            );
+            let got = gpu.download(&outb, frames * q_dim);
+            let mut want = vec![0.0f64; frames * q_dim];
+            let scale = 1.0 / (head_dim as f64).sqrt();
+            let group = if kv_heads == 0 { 1 } else { heads / kv_heads };
+            for row in 0..frames {
+                let window = window as usize;
+                let start = select_start(row + 1, window);
+                for head in 0..heads {
+                    let kvh = if kv_heads == 0 { head } else { head / group };
+                    let qo = (row * heads + head) * head_dim;
+                    let qrow = &q[qo..qo + head_dim];
+                    let mut scores = Vec::with_capacity(row + 1 - start);
+                    for pos in start..=row {
+                        let ko =
+                            (pos * (if kv_heads == 0 { heads } else { kv_heads }) + kvh) * head_dim;
+                        let dot: f64 = qrow
+                            .iter()
+                            .zip(&k[ko..ko + head_dim])
+                            .map(|(a, b)| *a as f64 * *b as f64)
+                            .sum();
+                        scores.push(dot * scale);
+                    }
+                    let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
+                    let sum: f64 = exps.iter().sum();
+                    for (j, weight) in exps.iter().enumerate() {
+                        let pos = start + j;
+                        let vo =
+                            (pos * (if kv_heads == 0 { heads } else { kv_heads }) + kvh) * head_dim;
+                        for (dim, out) in want[qo..qo + head_dim].iter_mut().enumerate() {
+                            *out += weight / sum * v[vo + dim] as f64;
+                        }
+                    }
+                }
+            }
+            let err = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (*a as f64 - *b).abs() / b.abs().max(1.0))
+                .fold(0.0f64, f64::max);
+            report.record(
+                &format!("{name} (T={frames}, w={window}, kv={kv_heads})"),
+                if err < 1e-4 {
+                    Ok(format!("max rel err {err:.2e}"))
+                } else {
+                    Err(format!("max rel err {err:.2e} >= 1e-4"))
+                },
+            );
+        }
     }
 
     // ---- S2.6: Kernel cache must rebind when the same key gets new buffers -

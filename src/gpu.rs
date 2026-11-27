@@ -691,6 +691,7 @@ pub struct Gpu {
     /// Weight uploads queued for one batched `copy_buffer_to_buffer` submit
     /// (`begin_bulk_upload` .. `end_bulk_upload`).
     bulk: RefCell<Option<BulkUpload>>,
+    bulk_depth: Cell<usize>,
 }
 
 /// A parameter block from the pool: bound whole, offset always 0.
@@ -871,6 +872,7 @@ impl Gpu {
             dummy_bias: RefCell::new(None),
             read_staging: RefCell::new(None),
             bulk: RefCell::new(None),
+            bulk_depth: Cell::new(0),
         })
     }
 
@@ -936,14 +938,26 @@ impl Gpu {
     /// (~1.0-1.2 s for the codec alone). Inside a bulk window the bytes are
     /// queued instead, and `end_bulk_upload` moves them with one write and one
     /// `copy_buffer_to_buffer` submit per 64 MB chunk.
+    pub fn in_bulk_upload(&self) -> bool {
+        self.bulk_depth.get() > 0
+    }
+
     pub fn begin_bulk_upload(&self) {
-        *self.bulk.borrow_mut() = Some(BulkUpload::new());
+        let d = self.bulk_depth.get();
+        self.bulk_depth.set(d + 1);
+        if d == 0 {
+            *self.bulk.borrow_mut() = Some(BulkUpload::new());
+        }
     }
 
     /// Close the bulk window, flushing whatever is still queued.
     pub fn end_bulk_upload(&self) {
-        self.bulk_flush();
-        *self.bulk.borrow_mut() = None;
+        let d = self.bulk_depth.get().saturating_sub(1);
+        self.bulk_depth.set(d);
+        if d == 0 {
+            self.bulk_flush();
+            *self.bulk.borrow_mut() = None;
+        }
     }
 
     /// Flush the queued bulk uploads (also called from `flush`, so a buffer is
@@ -1110,6 +1124,20 @@ impl Gpu {
     }
 
     /// Params block (u32 words) for a kernel.
+    /// Upload raw u16 weight bits (native f16 storage).
+    pub fn upload_u16(&self, label: &str, data: &[u16]) -> Buffer {
+        let bytes = bytemuck::cast_slice(data);
+        let buffer = self.storage(bytes.len() as u64, label);
+        self.write_chunked_u16(&buffer, bytes);
+        self.stats.borrow_mut().bytes_uploaded += bytes.len() as u64;
+        *self
+            .upload_labels
+            .borrow_mut()
+            .entry(label.to_string())
+            .or_insert(0) += bytes.len() as u64;
+        buffer
+    }
+
     pub fn upload_u32(&self, label: &str, data: &[u32]) -> Buffer {
         self.device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1230,6 +1258,21 @@ impl Gpu {
     /// that way, 89 ms with the same bytes in slices (the staging belt then
     /// reuses its buffers). Slower than the 2.5-5.9 GB/s a clean process
     /// measures, so the destination buffer's first-touch is also in there.
+    fn write_chunked_u16(&self, buffer: &Buffer, bytes: &[u8]) {
+        const CHUNK: usize = 4 << 20;
+        if self.bulk.borrow().is_some() {
+            self.stage_bytes(buffer, bytes);
+        } else {
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let end = (offset + CHUNK).min(bytes.len());
+                self.queue
+                    .write_buffer(buffer, offset as u64, &bytes[offset..end]);
+                offset = end;
+            }
+        }
+    }
+
     fn write_chunked(&self, buffer: &Buffer, data: &[f32]) {
         const CHUNK: usize = 4 << 20; // floats: 16 MB
         let start = std::time::Instant::now();

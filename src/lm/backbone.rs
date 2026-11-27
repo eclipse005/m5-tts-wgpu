@@ -12,6 +12,7 @@ use crate::cpu_ops;
 use crate::gpu::WgpuBuffer as Buffer;
 use crate::gpu_ops;
 use crate::ops;
+use crate::shaders;
 
 /// Persistent scratch for one fused arena depth layer: the six intermediates of
 /// the 6-dispatch fused step, allocated once and reused every codebook step so
@@ -1272,6 +1273,16 @@ impl Lm {
             return Ok(());
         }
         let gpu = self.device().gpu()?;
+        gpu.pipeline("gemm_64x64_f32", shaders::GEMM_64X64_F32, "main");
+        if crate::gpu_ops::subgroup_enabled(gpu) {
+            gpu.pipeline(
+                "flash_attention_sg_f32",
+                shaders::FLASH_ATTENTION_SG_F32,
+                "main",
+            );
+        } else {
+            gpu.pipeline("flash_attention_f32", shaders::FLASH_ATTENTION_F32, "main");
+        }
         gpu.set_no_record(true);
         let walked = (|| -> Result<()> {
             self.audio_embedding_device()?;
@@ -1303,7 +1314,9 @@ impl Lm {
             Ok(())
         })();
         gpu.set_no_record(false);
-        gpu.sync();
+        if !gpu.in_bulk_upload() {
+            gpu.sync();
+        }
         walked
     }
 
