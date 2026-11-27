@@ -10,6 +10,7 @@ use anyhow::{bail, Result};
 use super::*;
 use crate::cpu_ops;
 use crate::gpu::WgpuBuffer as Buffer;
+use crate::gpu_ops;
 use crate::ops;
 
 /// Persistent scratch for one fused arena depth layer: the six intermediates of
@@ -41,23 +42,45 @@ pub struct DepthBf16W {
 
 pub struct DepthFusedGpu {
     pub rms: crate::gpu::Kernel,
+    pub rms_sg: crate::gpu::Kernel,
     pub gemv: crate::gpu::Kernel,
+    pub norm_gemv_f32: crate::gpu::Kernel,
     pub qkv_attend: crate::gpu::Kernel,
+    pub qkv_attend_compact: crate::gpu::Kernel,
     pub gemv_add: crate::gpu::Kernel,
+    pub gemv_add_sg: crate::gpu::Kernel,
     pub norm_gateup: crate::gpu::Kernel,
+    pub norm_gateup_sg: crate::gpu::Kernel,
     pub silu_down: crate::gpu::Kernel,
-    pub gemv_bf16: crate::gpu::Kernel,
+    pub silu_down_sg: crate::gpu::Kernel,
+    pub use_subgroup: bool,
+    pub warp32: bool,
     /// rms-norm + qkv projection in one dispatch (see `NORM_GEMV_BF16_F32`).
     pub norm_gemv_bf16: crate::gpu::Kernel,
     pub gemv_add_bf16: crate::gpu::Kernel,
+    pub gemv_add_bf16_sg: crate::gpu::Kernel,
     pub norm_gateup_bf16: crate::gpu::Kernel,
+    pub norm_gateup_bf16_sg: crate::gpu::Kernel,
     pub silu_down_bf16: crate::gpu::Kernel,
+    pub silu_down_bf16_sg: crate::gpu::Kernel,
     /// Packed bf16 weights per layer (None for f32 checkpoints).
     pub bf16: Option<Vec<DepthBf16W>>,
     pub layers: Vec<DepthFusedScratch>,
     pub kv: RefCell<KvCache>,
     pub norm_out: Tensor,
     pub zero1: Tensor,
+    // Persistent frame arena: one set of buffers bound once for all frames.
+    pub tokens: crate::device::Tokens,
+    pub last_h: Tensor,
+    pub noise: Tensor,
+    pub logits: Tensor,
+    pub embed: Tensor,
+    pub embed_sum_kernel: crate::gpu::Kernel,
+    pub sample_kernel: crate::gpu::Kernel,
+    pub head0_kernel: crate::gpu::Kernel,
+    pub head_bf16_kernel: crate::gpu::Kernel,
+    pub norm_head_kernel: crate::gpu::Kernel,
+    pub norm_head_bf16_kernel: crate::gpu::Kernel,
 }
 
 /// Fixed decode-step scratch buffers for the fused GPU layer (see
@@ -69,6 +92,28 @@ pub struct GpuLayerScratch {
     pub x1: Tensor,
     pub gate_up: Tensor,
     pub x_out: Tensor,
+}
+
+/// Persistent scratch + cached kernels for the 8-layer GPU backbone decode.
+/// The first layer reads a persistent input row; every later layer reads the
+/// previous layer's persistent `x_out`, so each bind-group key is stable across
+/// frames (only the small params block changes).
+pub struct BackboneArena {
+    pub input: Tensor,
+    pub layers: Vec<GpuLayerScratch>,
+    pub rms: crate::gpu::Kernel,
+    pub gemv: crate::gpu::Kernel,
+    pub gemv_vec4: crate::gpu::Kernel,
+    pub norm_gemv_f32: crate::gpu::Kernel,
+    pub qkv_attend: crate::gpu::Kernel,
+    pub gemv_add: crate::gpu::Kernel,
+    pub norm_gateup: crate::gpu::Kernel,
+    pub silu_down: crate::gpu::Kernel,
+    pub bf16_norm_gemv: crate::gpu::Kernel,
+    pub bf16_gemv_add: crate::gpu::Kernel,
+    pub bf16_norm_gateup: crate::gpu::Kernel,
+    pub bf16_silu_down: crate::gpu::Kernel,
+    pub warp32: bool,
 }
 
 pub struct KvCache {
@@ -83,8 +128,8 @@ impl KvCache {
         let mut k = Vec::with_capacity(layers);
         let mut v = Vec::with_capacity(layers);
         for _ in 0..layers {
-            k.push(dev.zeros([capacity, HEADS * HEAD_DIM])?);
-            v.push(dev.zeros([capacity, HEADS * HEAD_DIM])?);
+            k.push(dev.zeros([capacity, KV_HEADS * HEAD_DIM])?);
+            v.push(dev.zeros([capacity, KV_HEADS * HEAD_DIM])?);
         }
         Ok(Self {
             k,
@@ -107,14 +152,14 @@ impl KvCache {
         let mut v = Vec::with_capacity(layers);
         for _ in 0..layers {
             for slot in [&mut k, &mut v] {
-                let raw = gpu.empty("depth-kv", capacity * HEADS * HEAD_DIM);
+                let raw = gpu.empty("depth-kv", capacity * KV_HEADS * HEAD_DIM);
                 slot.push(Tensor::Gpu(
                     crate::device::GpuBuffer {
                         raw,
                         gpu: Rc::clone(&rc),
                         owned: false,
                     },
-                    [capacity, HEADS * HEAD_DIM],
+                    [capacity, KV_HEADS * HEAD_DIM],
                 ));
             }
         }
@@ -303,6 +348,247 @@ impl Lm {
         Ok(out)
     }
 
+    /// A tensor handle over the persistent backbone input row.
+    pub fn backbone_input(&self) -> Result<Tensor> {
+        self.backbone_arena()?.input.handle([1, HIDDEN])
+    }
+
+    /// Persistent hidden row used by the GPU generation loop. Bound once by the
+    /// frame arena, so the codebook-0 head's bind group stays valid for all frames.
+    pub fn frame_last_h(&self) -> Result<Tensor> {
+        self.depth_fused_gpu()?.last_h.handle([1, HIDDEN])
+    }
+
+    /// Backbone step writing its final norm into a caller-owned persistent row.
+    /// Numerics are identical to [`Lm::backbone_step`]; only the output buffer
+    /// is supplied by the frame arena.
+    pub fn backbone_step_into(
+        &self,
+        x: &Tensor,
+        kv: &mut KvCache,
+        position: usize,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        if x.shape() != [1, HIDDEN] || out.shape() != [1, HIDDEN] {
+            bail!(
+                "backbone step expects [1, {HIDDEN}] in/out, got {:?} / {:?}",
+                x.shape(),
+                out.shape()
+            );
+        }
+        if position + 1 > kv.capacity {
+            bail!(
+                "position {position} exceeds the {}-frame cache",
+                kv.capacity
+            );
+        }
+        if self.device().is_gpu() {
+            let gpu = self.device().gpu()?;
+            let a = self.backbone_arena()?;
+            let (cos_t, sin_t) = self.gpu_rope_tables()?;
+            if x.gpu_buffer()? != a.input.gpu_buffer()? {
+                gpu_ops::copy(gpu, x.gpu_buffer()?, a.input.gpu_buffer()?, HIDDEN);
+            }
+            let q_dim = HEADS * HEAD_DIM;
+            let kv_dim = KV_HEADS * HEAD_DIM;
+            for layer in 0..BACKBONE_LAYERS {
+                let s = &a.layers[layer];
+                let input = if layer == 0 {
+                    &a.input
+                } else {
+                    &a.layers[layer - 1].x_out
+                };
+                let p = format!("backbone.layers.{layer}");
+                let in_norm = self.vector(&format!("{p}.input_layernorm.weight"), HIDDEN)?;
+                let post_norm =
+                    self.vector(&format!("{p}.post_attention_layernorm.weight"), HIDDEN)?;
+                let key = (layer as u64) << 8;
+                let bf16w = self.backbone_bf16_weights();
+                if let Some(w) = &bf16w {
+                    gpu_ops::f_norm_gemv(
+                        &a.bf16_norm_gemv,
+                        gpu,
+                        key | 2,
+                        input.gpu_buffer()?,
+                        in_norm.gpu_buffer()?,
+                        &w.qkv[layer],
+                        s.qkv.gpu_buffer()?,
+                        q_dim + 2 * kv_dim,
+                        HIDDEN,
+                        1e-5,
+                    );
+                } else {
+                    let qkv_w = self.qkv_weight("backbone", layer)?;
+                    gpu_ops::f_norm_gemv_f32(
+                        &a.norm_gemv_f32,
+                        gpu,
+                        key | 2,
+                        input.gpu_buffer()?,
+                        in_norm.gpu_buffer()?,
+                        qkv_w.gpu_buffer()?,
+                        s.qkv.gpu_buffer()?,
+                        q_dim + 2 * kv_dim,
+                        HIDDEN,
+                        1e-5,
+                    );
+                }
+                {
+                    let (ck, cv) = (&mut kv.k[layer], &mut kv.v[layer]);
+                    gpu_ops::f_qkv_attend_compact(
+                        &a.qkv_attend,
+                        gpu,
+                        key | 3,
+                        s.qkv.gpu_buffer()?,
+                        ck.gpu_buffer()?,
+                        cv.gpu_buffer()?,
+                        s.attended.gpu_buffer()?,
+                        cos_t.gpu_buffer()?,
+                        sin_t.gpu_buffer()?,
+                        position,
+                        HEADS,
+                        q_dim,
+                        kv_dim,
+                    );
+                }
+                if let Some(w) = &bf16w {
+                    gpu_ops::f_gemv_add(
+                        &a.bf16_gemv_add,
+                        gpu,
+                        key | 5,
+                        s.attended.gpu_buffer()?,
+                        &w.o[layer],
+                        input.gpu_buffer()?,
+                        s.x1.gpu_buffer()?,
+                        HIDDEN,
+                        q_dim,
+                    );
+                    gpu_ops::f_norm_gateup(
+                        &a.bf16_norm_gateup,
+                        gpu,
+                        key | 6,
+                        s.x1.gpu_buffer()?,
+                        post_norm.gpu_buffer()?,
+                        &w.gate[layer],
+                        &w.up[layer],
+                        s.gate_up.gpu_buffer()?,
+                        INTERMEDIATE,
+                        HIDDEN,
+                        1e-5,
+                    );
+                    gpu_ops::f_silu_down(
+                        &a.bf16_silu_down,
+                        gpu,
+                        key | 7,
+                        s.gate_up.gpu_buffer()?,
+                        &w.down[layer],
+                        s.x1.gpu_buffer()?,
+                        s.x_out.gpu_buffer()?,
+                        INTERMEDIATE,
+                        HIDDEN,
+                    );
+                } else {
+                    let o_w =
+                        self.tensor(&format!("{p}.self_attn.o_proj.weight"), [HIDDEN, q_dim])?;
+                    gpu_ops::f_gemv_add(
+                        &a.gemv_add,
+                        gpu,
+                        key | 5,
+                        s.attended.gpu_buffer()?,
+                        o_w.gpu_buffer()?,
+                        input.gpu_buffer()?,
+                        s.x1.gpu_buffer()?,
+                        HIDDEN,
+                        q_dim,
+                    );
+                    let gate_w =
+                        self.tensor(&format!("{p}.mlp.gate_proj.weight"), [INTERMEDIATE, HIDDEN])?;
+                    let up_w =
+                        self.tensor(&format!("{p}.mlp.up_proj.weight"), [INTERMEDIATE, HIDDEN])?;
+                    gpu_ops::f_norm_gateup(
+                        &a.norm_gateup,
+                        gpu,
+                        key | 6,
+                        s.x1.gpu_buffer()?,
+                        post_norm.gpu_buffer()?,
+                        gate_w.gpu_buffer()?,
+                        up_w.gpu_buffer()?,
+                        s.gate_up.gpu_buffer()?,
+                        INTERMEDIATE,
+                        HIDDEN,
+                        1e-5,
+                    );
+                    let down_w =
+                        self.tensor(&format!("{p}.mlp.down_proj.weight"), [HIDDEN, INTERMEDIATE])?;
+                    gpu_ops::f_silu_down(
+                        &a.silu_down,
+                        gpu,
+                        key | 7,
+                        s.gate_up.gpu_buffer()?,
+                        down_w.gpu_buffer()?,
+                        s.x1.gpu_buffer()?,
+                        s.x_out.gpu_buffer()?,
+                        INTERMEDIATE,
+                        HIDDEN,
+                    );
+                }
+            }
+            let norm = self.vector("backbone.norm.weight", HIDDEN)?;
+            gpu_ops::f_rms(
+                &a.rms,
+                gpu,
+                (BACKBONE_LAYERS as u64) << 8,
+                a.layers[BACKBONE_LAYERS - 1].x_out.gpu_buffer()?,
+                norm.gpu_buffer()?,
+                out.gpu_buffer()?,
+                1,
+                HIDDEN,
+                1e-5,
+            );
+        } else {
+            let (cos, sin) = rope_table(&[position]);
+            let mut hidden = self.device().copy(x)?;
+            for layer in 0..BACKBONE_LAYERS {
+                hidden = self.llama_layer(
+                    "backbone",
+                    layer,
+                    &hidden,
+                    &cos,
+                    &sin,
+                    Some((kv, position, false)),
+                )?;
+            }
+            let norm = self.vector("backbone.norm.weight", HIDDEN)?;
+            ops::rms_norm(self.device(), &hidden, &norm, out, 1e-5)?;
+        }
+        if position + 1 > kv.len {
+            kv.len = position + 1;
+        }
+        Ok(())
+    }
+
+    /// Sum the sixteen generated codebook embeddings directly into the
+    /// persistent backbone input. Tokens are already on the GPU in `d.tokens`.
+    pub fn embed_generated_into_backbone_input(&self) -> Result<()> {
+        let gpu = self.device().gpu()?;
+        let d = self.depth_fused_gpu()?;
+        let a = self.backbone_arena()?;
+        let table = self.audio_embedding_device()?;
+        let tokens = d.tokens.buffer.as_ref().expect("device tokens");
+        gpu_ops::f_embed_sum(
+            &d.embed_sum_kernel,
+            gpu,
+            0x6000_0000,
+            table.gpu_buffer()?,
+            tokens,
+            a.input.gpu_buffer()?,
+            HIDDEN,
+            0,
+            CODEBOOKS,
+            AUDIO_VOCAB,
+        );
+        Ok(())
+    }
+
     /// Codebook-0 logits for the last row of `h`, `[1, AUDIO_VOCAB]`.
     pub fn codebook0_logits(&self, h_last: &Tensor) -> Result<Tensor> {
         let weight = self.tensor("codebook0_head.weight", [AUDIO_VOCAB, HIDDEN])?;
@@ -399,18 +685,44 @@ impl Lm {
         ops::rope_tabled(dev, &mut q, &cos_t, &sin_t, HEADS, HEAD_DIM)?;
         ops::rope_tabled(dev, &mut k, &cos_t, &sin_t, KV_HEADS, HEAD_DIM)?;
 
-        let mut k_full = dev.uninit([frames, q_dim])?;
-        let mut v_full = dev.uninit([frames, q_dim])?;
-        ops::repeat_kv(dev, &k, &mut k_full, KV_HEADS, HEADS, HEAD_DIM)?;
-        ops::repeat_kv(dev, &v, &mut v_full, KV_HEADS, HEADS, HEAD_DIM)?;
-
         let mut attended = dev.uninit([frames, q_dim])?;
         match kv {
             Some((cache, position, prefill)) => {
                 let (cache_k, cache_v) = (&mut cache.k[index], &mut cache.v[index]);
-                ops::write_rows(dev, cache_k, position, &k_full)?;
-                ops::write_rows(dev, cache_v, position, &v_full)?;
-                if prefill {
+                let mut k_full = dev.uninit([frames, q_dim])?;
+                let mut v_full = dev.uninit([frames, q_dim])?;
+                ops::repeat_kv(dev, &k, &mut k_full, KV_HEADS, HEADS, HEAD_DIM)?;
+                ops::repeat_kv(dev, &v, &mut v_full, KV_HEADS, HEADS, HEAD_DIM)?;
+                ops::write_rows(dev, cache_k, position, &k)?;
+                ops::write_rows(dev, cache_v, position, &v)?;
+                if let Device::Gpu(gpu) = dev {
+                    if prefill {
+                        crate::gpu_ops::attention_compact_gqa(
+                            gpu,
+                            q.gpu_buffer()?,
+                            cache_k.gpu_buffer()?,
+                            cache_v.gpu_buffer()?,
+                            attended.gpu_buffer()?,
+                            frames,
+                            HEADS,
+                            HEAD_DIM,
+                            KV_HEADS,
+                            usize::MAX,
+                        );
+                    } else {
+                        crate::gpu_ops::attention_compact_decode(
+                            gpu,
+                            q.gpu_buffer()?,
+                            cache_k.gpu_buffer()?,
+                            cache_v.gpu_buffer()?,
+                            attended.gpu_buffer()?,
+                            position + 1,
+                            HEADS,
+                            HEAD_DIM,
+                            KV_HEADS,
+                        );
+                    }
+                } else if prefill {
                     ops::attention(
                         dev,
                         &q,
@@ -425,8 +737,8 @@ impl Lm {
                     ops::attention_decode(
                         dev,
                         &q,
-                        cache_k,
-                        cache_v,
+                        &k_full,
+                        &v_full,
                         &mut attended,
                         position + 1,
                         HEADS,
@@ -435,16 +747,11 @@ impl Lm {
                 }
             }
             None => {
-                ops::attention(
-                    dev,
-                    &q,
-                    &k_full,
-                    &v_full,
-                    &mut attended,
-                    HEADS,
-                    HEAD_DIM,
-                    frames,
-                )?;
+                let mut kf = dev.uninit([frames, q_dim])?;
+                let mut vf = dev.uninit([frames, q_dim])?;
+                ops::repeat_kv(dev, &k, &mut kf, KV_HEADS, HEADS, HEAD_DIM)?;
+                ops::repeat_kv(dev, &v, &mut vf, KV_HEADS, HEADS, HEAD_DIM)?;
+                ops::attention(dev, &q, &kf, &vf, &mut attended, HEADS, HEAD_DIM, frames)?;
             }
         }
 
@@ -581,17 +888,31 @@ impl Lm {
         let (k, v) = rest.split_at_mut(kv_dim);
         cpu_ops::rope_tabled(q, cos, sin, 1, HEADS, HEAD_DIM);
         cpu_ops::rope_tabled(k, cos, sin, 1, KV_HEADS, HEAD_DIM);
+        cpu_ops::write_rows(cache.k[index].cpu_slice_mut()?, k, kv_dim, position);
+        cpu_ops::write_rows(cache.v[index].cpu_slice_mut()?, v, kv_dim, position);
         let mut k_full = vec![0.0f32; q_dim];
         let mut v_full = vec![0.0f32; q_dim];
-        cpu_ops::repeat_kv(k, &mut k_full, 1, KV_HEADS, HEADS, HEAD_DIM);
-        cpu_ops::repeat_kv(v, &mut v_full, 1, KV_HEADS, HEADS, HEAD_DIM);
-        cpu_ops::write_rows(cache.k[index].cpu_slice_mut()?, &k_full, q_dim, position);
-        cpu_ops::write_rows(cache.v[index].cpu_slice_mut()?, &v_full, q_dim, position);
+        cpu_ops::repeat_kv(
+            cache.k[index].cpu_slice()?,
+            &mut k_full,
+            position + 1,
+            KV_HEADS,
+            HEADS,
+            HEAD_DIM,
+        );
+        cpu_ops::repeat_kv(
+            cache.v[index].cpu_slice()?,
+            &mut v_full,
+            position + 1,
+            KV_HEADS,
+            HEADS,
+            HEAD_DIM,
+        );
         let mut attended = vec![0.0f32; q_dim];
         cpu_ops::attention_decode(
             q,
-            cache.k[index].cpu_slice()?,
-            cache.v[index].cpu_slice()?,
+            &k_full,
+            &v_full,
             &mut attended,
             position + 1,
             HEADS,
@@ -636,7 +957,7 @@ impl Lm {
 
 impl Lm {
     /// Concatenated bf16 rows for `[a; b; c]`, or `None` if any part is f32.
-    fn concat_bf16(&self, key: &str, names: &[String]) -> Option<Rc<Vec<u8>>> {
+    pub(crate) fn concat_bf16(&self, key: &str, names: &[String]) -> Option<Rc<Vec<u8>>> {
         if let Some(bytes) = self.bf16_cache.borrow().get(key) {
             return Some(bytes.clone());
         }
@@ -677,6 +998,144 @@ impl Lm {
 }
 
 impl Lm {
+    pub fn backbone_arena(&self) -> Result<std::rc::Rc<BackboneArena>> {
+        if let Some(a) = self.backbone_arena.borrow().as_ref() {
+            return Ok(std::rc::Rc::clone(a));
+        }
+        let dev = self.device();
+        let gpu = dev.gpu()?;
+        let rc = match dev {
+            Device::Gpu(g) => std::rc::Rc::clone(g),
+            _ => unreachable!("backbone arena is GPU-only"),
+        };
+        let fresh = |len: usize| -> Tensor {
+            let raw = gpu.empty("backbone-arena", len);
+            Tensor::Gpu(
+                crate::device::GpuBuffer {
+                    raw,
+                    gpu: std::rc::Rc::clone(&rc),
+                    owned: false,
+                },
+                [1, len],
+            )
+        };
+        let q_dim = HEADS * HEAD_DIM;
+        let layers = (0..BACKBONE_LAYERS)
+            .map(|_| GpuLayerScratch {
+                attended: fresh(q_dim),
+                normed: fresh(HIDDEN),
+                qkv: fresh(q_dim + 2 * KV_HEADS * HEAD_DIM),
+                x1: fresh(HIDDEN),
+                gate_up: fresh(2 * INTERMEDIATE),
+                x_out: fresh(HIDDEN),
+            })
+            .collect();
+        let warp32 = crate::gpu_ops::warp32_subgroup_enabled(gpu);
+        let arena = std::rc::Rc::new(BackboneArena {
+            input: fresh(HIDDEN),
+            layers,
+            rms: gpu.kernel_params(
+                "bb.rms",
+                if crate::gpu_ops::subgroup_enabled(gpu) {
+                    crate::shaders::RMS_NORM_F32_SUBGROUP
+                } else {
+                    crate::shaders::RMS_NORM_F32
+                },
+                "ro,ro,rw",
+            ),
+            gemv: gpu.kernel_params("bb.gemv", crate::shaders::GEMV_F32, "ro,ro,ro,rw"),
+            gemv_vec4: gpu.kernel_params(
+                "bb.gemv_vec4",
+                crate::shaders::GEMV_VEC4_F32,
+                "ro,ro,ro,rw",
+            ),
+            norm_gemv_f32: gpu.kernel_params(
+                "bb.norm_gemv_f32",
+                if warp32 {
+                    crate::shaders::NORM_GEMV_F32_SG
+                } else {
+                    crate::shaders::NORM_GEMV_F32
+                },
+                "ro,ro,ro,rw",
+            ),
+            qkv_attend: gpu.kernel_params(
+                "bb.qkv_attend_compact",
+                if crate::gpu_ops::subgroup_enabled(gpu) {
+                    crate::shaders::QKV_ATTEND_COMPACT_SG_F32
+                } else {
+                    crate::shaders::QKV_ATTEND_COMPACT_F32
+                },
+                "ro,rw,rw,rw,ro,ro",
+            ),
+            gemv_add: gpu.kernel_params(
+                "bb.gemv_add",
+                if warp32 {
+                    crate::shaders::GEMV_ADD_F32_SG
+                } else {
+                    crate::shaders::GEMV_ADD_F32
+                },
+                "ro,ro,ro,rw",
+            ),
+            norm_gateup: gpu.kernel_params(
+                "bb.norm_gateup",
+                if warp32 {
+                    crate::shaders::NORM_GATEUP_F32_SG
+                } else {
+                    crate::shaders::NORM_GATEUP_F32
+                },
+                "ro,ro,ro,ro,rw",
+            ),
+            silu_down: gpu.kernel_params(
+                "bb.silu_down",
+                if warp32 {
+                    crate::shaders::SILU_DOWN_F32_SG
+                } else {
+                    crate::shaders::SILU_DOWN_F32
+                },
+                "ro,ro,ro,rw",
+            ),
+            bf16_norm_gemv: gpu.kernel_params(
+                "bb.bf16_norm_gemv",
+                if warp32 {
+                    crate::shaders::NORM_GEMV_BF16_SG
+                } else {
+                    crate::shaders::NORM_GEMV_BF16_F32
+                },
+                "ro,ro,ro,rw",
+            ),
+            bf16_gemv_add: gpu.kernel_params(
+                "bb.bf16_gemv_add",
+                if warp32 {
+                    crate::shaders::GEMV_ADD_BF16_SG
+                } else {
+                    crate::shaders::GEMV_ADD_BF16_F32
+                },
+                "ro,ro,ro,rw",
+            ),
+            bf16_norm_gateup: gpu.kernel_params(
+                "bb.bf16_norm_gateup",
+                if warp32 {
+                    crate::shaders::NORM_GATEUP_BF16_SG
+                } else {
+                    crate::shaders::NORM_GATEUP_BF16_F32
+                },
+                "ro,ro,ro,ro,rw",
+            ),
+            bf16_silu_down: gpu.kernel_params(
+                "bb.bf16_silu_down",
+                if warp32 {
+                    crate::shaders::SILU_DOWN_BF16_SG
+                } else {
+                    crate::shaders::SILU_DOWN_BF16_F32
+                },
+                "ro,ro,ro,rw",
+            ),
+            warp32,
+        });
+        *self.backbone_arena.borrow_mut() = Some(std::rc::Rc::clone(&arena));
+        Ok(arena)
+    }
+
     /// bf16 variant of [`Lm::llama_layer_cpu_step`]: identical math, half the
     /// weight bytes. Only used when every weight of the layer is stored bf16
     /// (VoiceClone); CustomVoice stays on the f32 path.
@@ -744,7 +1203,7 @@ impl Lm {
         lap("qkv", &mut tick);
         {
             let (cache_k, cache_v) = (&mut cache.k[index], &mut cache.v[index]);
-            crate::gpu_ops::qkv_attend_f32(
+            crate::gpu_ops::qkv_attend_compact_f32(
                 gpu,
                 qkv.gpu_buffer()?,
                 cache_k.gpu_buffer()?,
@@ -755,6 +1214,7 @@ impl Lm {
                 position,
                 HEADS,
                 q_dim,
+                KV_HEADS * HEAD_DIM,
             );
         }
         lap("attn", &mut tick);
@@ -815,12 +1275,19 @@ impl Lm {
         gpu.set_no_record(true);
         let walked = (|| -> Result<()> {
             self.audio_embedding_device()?;
-            for codebook in 0..CODEBOOKS - 1 {
-                self.audio_head_matrix(codebook)?;
-            }
-            self.tensor("projection.weight", [HIDDEN, HIDDEN])?;
             self.depth_fused_gpu()?;
-            // Backbone: the same tensors the prefill and every decode step touch.
+            let bf16 = self.head_bf16_weights().is_some();
+            if bf16 {
+                // VoiceClone: decode heads live entirely in packed BF16; neither
+                // F32 head/projection copy is used by prefill or BF16 decode.
+                let _ = self.backbone_bf16_weights();
+            } else {
+                for codebook in 0..CODEBOOKS - 1 {
+                    self.audio_head_matrix(codebook)?;
+                }
+                self.tensor("projection.weight", [HIDDEN, HIDDEN])?;
+            }
+            // Backbone prefill keeps F32 weights; decode uses the BF16 set above.
             for layer in 0..BACKBONE_LAYERS {
                 let p = format!("backbone.layers.{layer}");
                 self.vector(&format!("{p}.input_layernorm.weight"), HIDDEN)?;
@@ -901,18 +1368,52 @@ impl Lm {
                 self.qkv_weight("decoder", index)?;
             }
         }
+        let warp32 = crate::gpu_ops::warp32_subgroup_enabled(gpu);
         let d = Rc::new(DepthFusedGpu {
             rms: gpu.kernel_params("f.rms", crate::shaders::RMS_NORM_F32, "ro,ro,rw"),
+            rms_sg: gpu.kernel_params(
+                "f.rms_sg",
+                crate::shaders::RMS_NORM_F32_SUBGROUP,
+                "ro,ro,rw",
+            ),
             gemv: gpu.kernel_params("f.gemv", crate::shaders::GEMV_F32, "ro,ro,ro,rw"),
+            norm_gemv_f32: gpu.kernel_params(
+                "f.norm_gemv_f32",
+                if warp32 {
+                    crate::shaders::NORM_GEMV_F32_SG
+                } else {
+                    crate::shaders::NORM_GEMV_F32
+                },
+                "ro,ro,ro,rw",
+            ),
             qkv_attend: gpu.kernel_params(
                 "f.qkv_attend",
                 crate::shaders::QKV_ATTEND_F32,
                 "ro,rw,rw,rw,ro,ro",
             ),
+            qkv_attend_compact: gpu.kernel_params(
+                "f.qkv_attend_compact",
+                if crate::gpu_ops::subgroup_enabled(gpu) {
+                    crate::shaders::QKV_ATTEND_COMPACT_SG_F32
+                } else {
+                    crate::shaders::QKV_ATTEND_COMPACT_F32
+                },
+                "ro,rw,rw,rw,ro,ro",
+            ),
             gemv_add: gpu.kernel_params("f.gemv_add", crate::shaders::GEMV_ADD_F32, "ro,ro,ro,rw"),
+            gemv_add_sg: gpu.kernel_params(
+                "f.gemv_add_sg",
+                crate::shaders::GEMV_ADD_F32_SG,
+                "ro,ro,ro,rw",
+            ),
             norm_gateup: gpu.kernel_params(
                 "f.norm_gateup",
                 crate::shaders::NORM_GATEUP_F32,
+                "ro,ro,ro,ro,rw",
+            ),
+            norm_gateup_sg: gpu.kernel_params(
+                "f.norm_gateup_sg",
+                crate::shaders::NORM_GATEUP_F32_SG,
                 "ro,ro,ro,ro,rw",
             ),
             silu_down: gpu.kernel_params(
@@ -920,10 +1421,20 @@ impl Lm {
                 crate::shaders::SILU_DOWN_F32,
                 "ro,ro,ro,rw",
             ),
-            gemv_bf16: gpu.kernel_params("fb.gemv", crate::shaders::GEMV_BF16_F32, "ro,ro,ro,rw"),
+            silu_down_sg: gpu.kernel_params(
+                "f.silu_down_sg",
+                crate::shaders::SILU_DOWN_F32_SG,
+                "ro,ro,ro,rw",
+            ),
+            use_subgroup: crate::gpu_ops::subgroup_enabled(gpu),
+            warp32,
             norm_gemv_bf16: gpu.kernel_params(
                 "fb.norm_gemv",
-                crate::shaders::NORM_GEMV_BF16_F32,
+                if warp32 {
+                    crate::shaders::NORM_GEMV_BF16_SG
+                } else {
+                    crate::shaders::NORM_GEMV_BF16_F32
+                },
                 "ro,ro,ro,rw",
             ),
             gemv_add_bf16: gpu.kernel_params(
@@ -931,9 +1442,19 @@ impl Lm {
                 crate::shaders::GEMV_ADD_BF16_F32,
                 "ro,ro,ro,rw",
             ),
+            gemv_add_bf16_sg: gpu.kernel_params(
+                "fb.gemv_add_sg",
+                crate::shaders::GEMV_ADD_BF16_SG,
+                "ro,ro,ro,rw",
+            ),
             norm_gateup_bf16: gpu.kernel_params(
                 "fb.norm_gateup",
                 crate::shaders::NORM_GATEUP_BF16_F32,
+                "ro,ro,ro,ro,rw",
+            ),
+            norm_gateup_bf16_sg: gpu.kernel_params(
+                "fb.norm_gateup_sg",
+                crate::shaders::NORM_GATEUP_BF16_SG,
                 "ro,ro,ro,ro,rw",
             ),
             silu_down_bf16: gpu.kernel_params(
@@ -941,11 +1462,71 @@ impl Lm {
                 crate::shaders::SILU_DOWN_BF16_F32,
                 "ro,ro,ro,rw",
             ),
+            silu_down_bf16_sg: gpu.kernel_params(
+                "fb.silu_down_sg",
+                crate::shaders::SILU_DOWN_BF16_SG,
+                "ro,ro,ro,rw",
+            ),
             bf16,
             layers,
             kv: RefCell::new(KvCache::new_fresh(dev, DEPTH_LAYERS, CODEBOOKS + 2)?),
             norm_out: fresh(HIDDEN),
             zero1: dev.tensor([1, 1], &[0.0])?,
+            tokens: dev.tokens(&[0u32; CODEBOOKS])?,
+            last_h: fresh(HIDDEN),
+            noise: fresh(CODEBOOKS * AUDIO_VOCAB),
+            logits: fresh(AUDIO_VOCAB),
+            embed: fresh(HIDDEN),
+            embed_sum_kernel: gpu.kernel_params(
+                "frame.embed_sum",
+                crate::shaders::EMBED_SUM_F32,
+                "ro,ro,rw",
+            ),
+            sample_kernel: gpu.kernel_params(
+                "frame.sample_topk",
+                if crate::gpu_ops::subgroup_enabled(gpu) {
+                    crate::shaders::SAMPLE_TOPK_F32_SG
+                } else {
+                    crate::shaders::SAMPLE_TOPK_F32
+                },
+                "ro,ro,rw",
+            ),
+            head0_kernel: gpu.kernel_params(
+                "frame.head0",
+                if warp32 {
+                    crate::shaders::GEMV_VEC4_F32_SG
+                } else {
+                    crate::shaders::GEMV_VEC4_F32
+                },
+                "ro,ro,ro,rw",
+            ),
+            head_bf16_kernel: gpu.kernel_params(
+                "frame.head_bf16",
+                if warp32 {
+                    crate::shaders::GEMV_BF16_SG
+                } else {
+                    crate::shaders::GEMV_BF16_F32
+                },
+                "ro,ro,ro,rw",
+            ),
+            norm_head_kernel: gpu.kernel_params(
+                "frame.norm_head",
+                if warp32 {
+                    crate::shaders::NORM_GEMV_F32_SG
+                } else {
+                    crate::shaders::NORM_GEMV_F32
+                },
+                "ro,ro,ro,rw",
+            ),
+            norm_head_bf16_kernel: gpu.kernel_params(
+                "frame.norm_head_bf16",
+                if warp32 {
+                    crate::shaders::NORM_GEMV_BF16_SG
+                } else {
+                    crate::shaders::NORM_GEMV_BF16_F32
+                },
+                "ro,ro,ro,rw",
+            ),
         });
         *self.depth_fused.borrow_mut() = Some(Rc::clone(&d));
         Ok(d)
@@ -996,24 +1577,31 @@ impl Lm {
             );
             {
                 let kv = d.kv.borrow();
-                crate::gpu_ops::f_qkv_attend(
-                    &d.qkv_attend,
-                    gpu,
-                    key | 2,
-                    s.qkv.gpu_buffer()?,
-                    kv.k[index].gpu_buffer()?,
-                    kv.v[index].gpu_buffer()?,
-                    s.attended.gpu_buffer()?,
-                    cos_t.gpu_buffer()?,
-                    sin_t.gpu_buffer()?,
-                    position,
-                    HEADS,
-                    q_dim,
-                    kv_dim,
-                );
+                {
+                    let key_lo = 2u64;
+                    crate::gpu_ops::f_qkv_attend_compact(
+                        &d.qkv_attend_compact,
+                        gpu,
+                        key | key_lo,
+                        s.qkv.gpu_buffer()?,
+                        kv.k[index].gpu_buffer()?,
+                        kv.v[index].gpu_buffer()?,
+                        s.attended.gpu_buffer()?,
+                        cos_t.gpu_buffer()?,
+                        sin_t.gpu_buffer()?,
+                        position,
+                        HEADS,
+                        q_dim,
+                        kv_dim,
+                    );
+                }
             }
             crate::gpu_ops::f_gemv_add(
-                &d.gemv_add_bf16,
+                if d.warp32 {
+                    &d.gemv_add_bf16_sg
+                } else {
+                    &d.gemv_add_bf16
+                },
                 gpu,
                 key | 3,
                 s.attended.gpu_buffer()?,
@@ -1024,7 +1612,11 @@ impl Lm {
                 q_dim,
             );
             crate::gpu_ops::f_norm_gateup(
-                &d.norm_gateup_bf16,
+                if d.warp32 {
+                    &d.norm_gateup_bf16_sg
+                } else {
+                    &d.norm_gateup_bf16
+                },
                 gpu,
                 key | 4,
                 s.x1.gpu_buffer()?,
@@ -1037,7 +1629,11 @@ impl Lm {
                 1e-5,
             );
             crate::gpu_ops::f_silu_down(
-                &d.silu_down_bf16,
+                if d.warp32 {
+                    &d.silu_down_bf16_sg
+                } else {
+                    &d.silu_down_bf16
+                },
                 gpu,
                 key | 5,
                 s.gate_up.gpu_buffer()?,
@@ -1049,50 +1645,47 @@ impl Lm {
             );
             return Ok(());
         }
-        crate::gpu_ops::f_rms(
-            &d.rms,
-            gpu,
-            key,
-            input.gpu_buffer()?,
-            input_norm.gpu_buffer()?,
-            s.normed.gpu_buffer()?,
-            1,
-            HIDDEN,
-            1e-5,
-        );
         let qkv_w = self.qkv_weight("decoder", index)?;
-        crate::gpu_ops::f_gemv(
-            &d.gemv,
+        crate::gpu_ops::f_norm_gemv_f32(
+            &d.norm_gemv_f32,
             gpu,
             key | 1,
-            s.normed.gpu_buffer()?,
+            input.gpu_buffer()?,
+            input_norm.gpu_buffer()?,
             qkv_w.gpu_buffer()?,
-            d.zero1.gpu_buffer()?,
             s.qkv.gpu_buffer()?,
             q_dim + 2 * kv_dim,
             HIDDEN,
+            1e-5,
         );
         {
             let kv = d.kv.borrow();
-            crate::gpu_ops::f_qkv_attend(
-                &d.qkv_attend,
-                gpu,
-                key | 2,
-                s.qkv.gpu_buffer()?,
-                kv.k[index].gpu_buffer()?,
-                kv.v[index].gpu_buffer()?,
-                s.attended.gpu_buffer()?,
-                cos_t.gpu_buffer()?,
-                sin_t.gpu_buffer()?,
-                position,
-                HEADS,
-                q_dim,
-                kv_dim,
-            );
+            {
+                let key_lo = 2u64;
+                crate::gpu_ops::f_qkv_attend_compact(
+                    &d.qkv_attend_compact,
+                    gpu,
+                    key | key_lo,
+                    s.qkv.gpu_buffer()?,
+                    kv.k[index].gpu_buffer()?,
+                    kv.v[index].gpu_buffer()?,
+                    s.attended.gpu_buffer()?,
+                    cos_t.gpu_buffer()?,
+                    sin_t.gpu_buffer()?,
+                    position,
+                    HEADS,
+                    q_dim,
+                    kv_dim,
+                );
+            }
         }
         let o_w = self.tensor(&format!("{p}.self_attn.o_proj.weight"), [HIDDEN, q_dim])?;
         crate::gpu_ops::f_gemv_add(
-            &d.gemv_add,
+            if d.warp32 {
+                &d.gemv_add_sg
+            } else {
+                &d.gemv_add
+            },
             gpu,
             key | 3,
             s.attended.gpu_buffer()?,
@@ -1105,7 +1698,11 @@ impl Lm {
         let gate_w = self.tensor(&format!("{p}.mlp.gate_proj.weight"), [INTERMEDIATE, HIDDEN])?;
         let up_w = self.tensor(&format!("{p}.mlp.up_proj.weight"), [INTERMEDIATE, HIDDEN])?;
         crate::gpu_ops::f_norm_gateup(
-            &d.norm_gateup,
+            if d.warp32 {
+                &d.norm_gateup_sg
+            } else {
+                &d.norm_gateup
+            },
             gpu,
             key | 4,
             s.x1.gpu_buffer()?,
@@ -1119,7 +1716,11 @@ impl Lm {
         );
         let down_w = self.tensor(&format!("{p}.mlp.down_proj.weight"), [HIDDEN, INTERMEDIATE])?;
         crate::gpu_ops::f_silu_down(
-            &d.silu_down,
+            if d.warp32 {
+                &d.silu_down_sg
+            } else {
+                &d.silu_down
+            },
             gpu,
             key | 5,
             s.gate_up.gpu_buffer()?,

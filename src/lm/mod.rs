@@ -49,6 +49,22 @@ pub const ROPE_ORIGINAL_MAX: usize = 2048;
 
 /// An M5 checkpoint bundle with its device-resident weights and host embedding
 /// tables.
+/// Packed BF16 head/projection weights for a BF16 checkpoint. Words hold two
+/// little-endian bf16 values; the ordered shader widens them in F32 order.
+pub struct HeadBf16W {
+    pub codebook0: crate::gpu::WgpuBuffer,
+    pub audio: Vec<crate::gpu::WgpuBuffer>,
+    pub projection: crate::gpu::WgpuBuffer,
+}
+/// Packed BF16 backbone layer weights for the 8 decode layers.
+pub struct BackboneBf16W {
+    pub qkv: Vec<crate::gpu::WgpuBuffer>,
+    pub o: Vec<crate::gpu::WgpuBuffer>,
+    pub gate: Vec<crate::gpu::WgpuBuffer>,
+    pub up: Vec<crate::gpu::WgpuBuffer>,
+    pub down: Vec<crate::gpu::WgpuBuffer>,
+}
+
 pub struct Lm {
     pub cfg: ModelConfig,
     pub tok: Tok,
@@ -79,6 +95,9 @@ pub struct Lm {
     /// Fused arena depth pass (6 dispatch/layer, cached bind groups, persistent
     /// scratch + KV): the default GPU depth path once verified.
     pub depth_fused: RefCell<Option<std::rc::Rc<backbone::DepthFusedGpu>>>,
+    pub backbone_arena: RefCell<Option<std::rc::Rc<backbone::BackboneArena>>>,
+    head_bf16: RefCell<Option<std::rc::Rc<HeadBf16W>>>,
+    backbone_bf16: RefCell<Option<std::rc::Rc<BackboneBf16W>>>,
 }
 
 impl Lm {
@@ -116,6 +135,9 @@ impl Lm {
             gpu_scratch: RefCell::new(None),
             gpu_rope: RefCell::new(None),
             depth_fused: RefCell::new(None),
+            backbone_arena: RefCell::new(None),
+            head_bf16: RefCell::new(None),
+            backbone_bf16: RefCell::new(None),
         })
     }
 
@@ -136,6 +158,87 @@ impl Lm {
         let bytes = Rc::new(entry.raw_bytes().to_vec());
         self.bf16_cache.borrow_mut().insert(name.to_string(), bytes.clone());
         Some(bytes)
+    }
+
+    /// Packed head/projection weights when the checkpoint stores them as BF16.
+    /// Called from `warm_tables()` so the CPU transpose and GPU upload happen in
+    /// the loader's bulk-upload window instead of on the first generation frame.
+    pub fn head_bf16_weights(&self) -> Option<std::rc::Rc<HeadBf16W>> {
+        if let Some(w) = self.head_bf16.borrow().as_ref() { return Some(w.clone()); }
+        let gpu = self.dev.gpu().ok()?;
+        let is_bf16 = |name: &str| self.weights.get(name).ok()
+            .map(|e| e.dtype == crate::weights::DType::Bf16).unwrap_or(false);
+        if !is_bf16("codebook0_head.weight") || !is_bf16("projection.weight") || !is_bf16("audio_head") {
+            return None;
+        }
+        let upload_words = |label: &str, bytes: Vec<u8>| -> crate::gpu::WgpuBuffer {
+            gpu.upload(label, bytemuck::cast_slice::<u8, f32>(&bytes))
+        };
+        let words = |bytes: &[u8]| -> Vec<u8> {
+            bytes.as_chunks::<4>().0.iter()
+                .flat_map(|c| c.iter().copied()).collect()
+        };
+        let codebook0 = upload_words("head-bf16-c0",
+            words(self.weights.raw_bytes("codebook0_head.weight").ok()?));
+        let projection = upload_words("head-bf16-proj",
+            words(self.weights.raw_bytes("projection.weight").ok()?));
+        let audio_entry = self.weights.get("audio_head").ok()?;
+        let audio_bytes = audio_entry.raw_bytes();
+        let row_bytes = audio_entry.row_width() * 2;
+        let mut audio = Vec::with_capacity(CODEBOOKS - 1);
+        for cb in 0..CODEBOOKS - 1 {
+            let src = &audio_bytes[cb * row_bytes..(cb + 1) * row_bytes];
+            // src is [HIDDEN, AUDIO_VOCAB] bf16; transpose to [AUDIO_VOCAB, HIDDEN].
+            let mut dst = vec![0u8; AUDIO_VOCAB * HIDDEN * 2];
+            for h in 0..HIDDEN {
+                for v in 0..AUDIO_VOCAB {
+                    let s = (h * AUDIO_VOCAB + v) * 2;
+                    let d = (v * HIDDEN + h) * 2;
+                    dst[d..d + 2].copy_from_slice(&src[s..s + 2]);
+                }
+            }
+            audio.push(upload_words("head-bf16-audio", words(&dst)));
+        }
+        let w = std::rc::Rc::new(HeadBf16W { codebook0, audio, projection });
+        *self.head_bf16.borrow_mut() = Some(w.clone());
+        Some(w)
+    }
+
+    /// Packed BF16 weights for the GPU backbone decode, when the checkpoint is
+    /// BF16 (VoiceClone). CustomVoice stays on F32.
+    pub fn backbone_bf16_weights(&self) -> Option<std::rc::Rc<BackboneBf16W>> {
+        if let Some(w) = self.backbone_bf16.borrow().as_ref() { return Some(w.clone()); }
+        let gpu = self.dev.gpu().ok()?;
+        let upload_words = |label: &str, bytes: Vec<u8>| -> crate::gpu::WgpuBuffer {
+            gpu.upload(label, bytemuck::cast_slice::<u8, f32>(&bytes))
+        };
+        let words = |bytes: &[u8]| -> Vec<u8> {
+            bytes.as_chunks::<4>().0.iter()
+                .flat_map(|c| c.iter().copied()).collect()
+        };
+        let mut w = BackboneBf16W {
+            qkv: Vec::new(), o: Vec::new(), gate: Vec::new(), up: Vec::new(), down: Vec::new(),
+        };
+        for layer in 0..BACKBONE_LAYERS {
+            let p = format!("backbone.layers.{layer}");
+            let qkv_bytes = self.concat_bf16(&format!("{p}.qkv.bf16"), &[
+                format!("{p}.self_attn.q_proj.weight"),
+                format!("{p}.self_attn.k_proj.weight"),
+                format!("{p}.self_attn.v_proj.weight"),
+            ])?;
+            w.qkv.push(upload_words("bb-bf16-qkv", words(&qkv_bytes)));
+            let o = self.bf16_bytes(&format!("{p}.self_attn.o_proj.weight"))?;
+            w.o.push(upload_words("bb-bf16-o", words(&o)));
+            let gate = self.bf16_bytes(&format!("{p}.mlp.gate_proj.weight"))?;
+            w.gate.push(upload_words("bb-bf16-gate", words(&gate)));
+            let up = self.bf16_bytes(&format!("{p}.mlp.up_proj.weight"))?;
+            w.up.push(upload_words("bb-bf16-up", words(&up)));
+            let down = self.bf16_bytes(&format!("{p}.mlp.down_proj.weight"))?;
+            w.down.push(upload_words("bb-bf16-down", words(&down)));
+        }
+        let w = std::rc::Rc::new(w);
+        *self.backbone_bf16.borrow_mut() = Some(w.clone());
+        Some(w)
     }
 
     /// Weight cache, exposed so sibling modules can memoise device copies.

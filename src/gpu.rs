@@ -420,14 +420,19 @@ struct ParamsPool {
 }
 
 /// An arena kernel: explicit layout + bind-group cache (ming nn.rs Kernel).
+type CachedBind = (wgpu::BindGroup, Buffer, Vec<Buffer>);
+
 pub struct Kernel {
     pub bgl: wgpu::BindGroupLayout,
     pub pipe: wgpu::ComputePipeline,
     name: String,
-    /// key -> (bind group, its own params buffer). The params buffer is bound
-    /// whole at offset 0 - no arena slots, no dynamic offsets, no cross-pass
-    /// usage-state reuse. It is rewritten only when the bytes change.
-    cache: RefCell<HashMap<u64, (wgpu::BindGroup, Buffer)>>,
+    /// key -> (bind group, its own params buffer, bound buffers). The params
+    /// buffer is bound whole at offset 0 - no arena slots, no dynamic offsets,
+    /// no cross-pass usage-state reuse. It is rewritten only when the bytes
+    /// change. The bound buffers are kept both to pin them for the lifetime of
+    /// the bind group and to detect a caller reusing a key with a different
+    /// buffer set (a new KV cache for the next audio fragment, for example).
+    cache: RefCell<HashMap<u64, CachedBind>>,
     /// key -> the params last uploaded for it. The fused decode re-uses each
     /// (layer, step, op) key with *identical* params every frame (the position is
     /// baked into the key), so this drops ~700 `write_buffer` calls from a
@@ -436,8 +441,9 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    /// Dispatch with a cached bind group under `key`. The caller must keep the
-    /// same buffer set for a key; only the uniform bytes change per dispatch.
+    /// Dispatch with a cached bind group under `key`. A key whose bound buffer
+    /// set changes is rebound and its params are re-uploaded; only unchanged
+    /// bytes on the same buffers skip the write.
     pub fn run(
         &self,
         gpu: &Gpu,
@@ -474,7 +480,19 @@ impl Kernel {
         workgroups: (u32, u32, u32),
         _params_dyn: bool,
     ) {
-        let hit = self.cache.borrow().get(&key).cloned();
+        let hit = {
+            let cache = self.cache.borrow();
+            cache
+                .get(&key)
+                .and_then(|(bind, params_buffer, prev_bufs)| {
+                    let same_bufs = prev_bufs.len() == bufs.len()
+                        && prev_bufs
+                            .iter()
+                            .zip(bufs.iter())
+                            .all(|(prev, cur)| prev == *cur);
+                    same_bufs.then(|| (bind.clone(), params_buffer.clone()))
+                })
+        };
         let (bind, params_buffer) = if let Some(pair) = hit {
             pair
         } else {
@@ -497,9 +515,18 @@ impl Kernel {
                 layout: &self.bgl,
                 entries: &entries,
             });
-            self.cache
-                .borrow_mut()
-                .insert(key, (bind.clone(), params_buffer.clone()));
+            self.cache.borrow_mut().insert(
+                key,
+                (
+                    bind.clone(),
+                    params_buffer.clone(),
+                    bufs.iter().map(|b| (*b).clone()).collect(),
+                ),
+            );
+            // Rebinding invalidates the cached bytes: the new params buffer
+            // starts uninitialised, or a recycled one now belongs to a new
+            // buffer set and must be uploaded afresh.
+            self.params.borrow_mut().remove(&key);
             (bind, params_buffer)
         };
         // The params bytes land with the batch that reads them (write_buffer is
@@ -595,6 +622,9 @@ pub struct Gpu {
     /// `M5_MAX_PENDING` (default `MAX_PENDING_DEFAULT`): dispatches allowed in
     /// one submit before it is cut short.
     max_pending: usize,
+    /// Per-frame override used only by the AR generation loop. It keeps the
+    /// global cap (and its buffer-retention behaviour) for codec/prefill work.
+    frame_cap: Cell<usize>,
     pending: RefCell<Vec<Pending>>,
     pipelines: RefCell<HashMap<String, (wgpu::ComputePipeline, wgpu::BindGroupLayout)>>,
     /// Driver pipeline cache (`.pipeline_cache` on disk when the adapter has
@@ -812,6 +842,7 @@ impl Gpu {
             backend: backend_name(info.backend),
             caps,
             max_pending,
+            frame_cap: Cell::new(0),
             pending: RefCell::new(Vec::new()),
             pipelines: RefCell::new(HashMap::new()),
             pipeline_cache,
@@ -841,6 +872,15 @@ impl Gpu {
             read_staging: RefCell::new(None),
             bulk: RefCell::new(None),
         })
+    }
+
+    /// Allow one submit per AR frame without changing the global cap used by
+    /// the codec (a global 512 was measurably slower on this 4 GB card).
+    pub fn set_frame_mode(&self, on: bool) {
+        // A full generation frame is ~135 dispatches; 2048 keeps even a
+        // profiled/instrumented frame in one submit while the normal 64-dispatch
+        // cap stays in force for codec/prefill work.
+        self.frame_cap.set(if on { 2048 } else { 0 });
     }
 
     /// Adapter capabilities (subgroup width class, f16, binding limits, ...).
@@ -1307,10 +1347,12 @@ impl Gpu {
     /// map next to it was written and never read.
     fn maybe_flush(&self) {
         let n = self.pending.borrow().len();
-        let cap = if self.primed.get() {
-            self.max_pending
-        } else {
+        let cap = if !self.primed.get() {
             FIRST_SUBMIT_MAX
+        } else if self.frame_cap.get() != 0 {
+            self.frame_cap.get()
+        } else {
+            self.max_pending
         };
         if n < cap {
             return;

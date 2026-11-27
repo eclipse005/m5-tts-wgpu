@@ -7,6 +7,18 @@ use crate::ops::Conv1d;
 use crate::{gpu::Gpu, shaders};
 use wgpu::Buffer;
 
+/// Whether the default-on subgroup kernels may be used on this adapter.
+/// `M5_NO_SUBGROUP=1` forces the portable shared-memory path for A/B testing.
+pub fn subgroup_enabled(gpu: &Gpu) -> bool {
+    gpu.caps().has_subgroup && std::env::var_os("M5_NO_SUBGROUP").is_none()
+}
+
+/// Warp32 row-per-subgroup kernels require exactly 32-lane subgroups; wider or
+/// generic adapters stay on the portable shared-memory kernels.
+pub fn warp32_subgroup_enabled(gpu: &Gpu) -> bool {
+    subgroup_enabled(gpu) && gpu.caps().subgroup_tier == crate::gpu::SubgroupTier::Warp32
+}
+
 /// Workgroup grid for a flat kernel: x is capped at 65535, y carries the rest
 /// (a single x dimension overflows on the last SEANet block, 18M elements).
 fn grid(total: usize) -> (u32, u32, u32) {
@@ -305,7 +317,13 @@ pub fn attention(
     head_dim: usize,
     window: usize,
 ) {
-    let params = gpu.params_u32(&[frames as u32, heads as u32, head_dim as u32, window as u32]);
+    let params = gpu.params_u32(&[
+        frames as u32,
+        heads as u32,
+        head_dim as u32,
+        window as u32,
+        0,
+    ]);
     gpu.dispatch_params(
         "attention_f32",
         shaders::ATTENTION_F32,
@@ -313,6 +331,75 @@ pub fn attention(
         &[(0, q), (1, k), (2, v), (3, out)],
         &params,
         ((frames * heads) as u32, 1, 1),
+    );
+}
+
+/// Causal attention over a compact GQA cache `[T, kv_heads*D]`: p[4]=kv_heads
+/// selects the compact indexing in `ATTENTION_F32` (0 keeps codec callers on
+/// the expanded layout).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_compact_gqa(
+    gpu: &Gpu,
+    q: &Buffer,
+    k: &Buffer,
+    v: &Buffer,
+    out: &Buffer,
+    frames: usize,
+    heads: usize,
+    head_dim: usize,
+    kv_heads: usize,
+    window: usize,
+) {
+    let params = gpu.params_u32(&[
+        frames as u32,
+        heads as u32,
+        head_dim as u32,
+        window as u32,
+        kv_heads as u32,
+    ]);
+    gpu.dispatch_params(
+        "attention_f32",
+        shaders::ATTENTION_F32,
+        "main",
+        &[(0, q), (1, k), (2, v), (3, out)],
+        &params,
+        ((frames * heads) as u32, 1, 1),
+    );
+}
+
+/// Single-query attention over a compact GQA cache `[T, kv_heads*D]`.
+/// Same reduction order as `ATTENTION_DECODE_F32`, with kv stride/head indexed
+/// by p[3] (kv_heads) instead of the expanded q-head stride.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_compact_decode(
+    gpu: &Gpu,
+    q: &Buffer,
+    k: &Buffer,
+    v: &Buffer,
+    out: &Buffer,
+    len: usize,
+    heads: usize,
+    head_dim: usize,
+    kv_heads: usize,
+) {
+    // Reuse ATTENTION_F32 with one query row: it maps each head to its kv head
+    // and computes causal scores over rows 0..=0, i.e. the full compact cache
+    // up to `len` when called with `frames = len` and the query as the last row.
+    // A dedicated decode kernel with a kv_stride parameter is used instead.
+    let params = gpu.params_u32(&[
+        len as u32,
+        heads as u32,
+        head_dim as u32,
+        kv_heads as u32,
+        0u32,
+    ]);
+    gpu.dispatch_params(
+        "attention_decode_compact_f32",
+        shaders::ATTENTION_DECODE_COMPACT_F32,
+        "main",
+        &[(0, q), (1, k), (2, v), (3, out)],
+        &params,
+        (heads as u32, 1, 1),
     );
 }
 
@@ -516,12 +603,13 @@ pub fn a_qkv_attend(
     q_rows: usize,
     kv_rows: usize,
 ) {
-    let uni: [u32; 5] = [
+    let uni: [u32; 6] = [
         q_rows as u32,
         kv_rows as u32,
         64u32,
         position as u32,
         heads as u32,
+        0u32,
     ];
     k.run(
         gpu,
@@ -761,6 +849,86 @@ pub fn f_rms(
     );
 }
 
+pub fn f_embed_sum(
+    k: &crate::gpu::Kernel,
+    gpu: &Gpu,
+    key: u64,
+    table: &Buffer,
+    tokens: &Buffer,
+    out: &Buffer,
+    hidden: usize,
+    cb_offset: usize,
+    cb_count: usize,
+    vocab: usize,
+) {
+    k.run_params(
+        gpu,
+        key,
+        &[
+            hidden as u32,
+            cb_offset as u32,
+            vocab as u32,
+            cb_count as u32,
+        ],
+        &[table, tokens, out],
+        (hidden.div_ceil(128).max(1) as u32, 1, 1),
+    );
+}
+
+/// top-k sampler on a cached bind group. The reduction order and tie-break are
+/// those of `SAMPLE_TOPK_F32`; only the params buffer is reused.
+#[allow(clippy::too_many_arguments)]
+pub fn f_sample_topk_offset(
+    k: &crate::gpu::Kernel,
+    gpu: &Gpu,
+    key: u64,
+    logits: &Buffer,
+    noise: &Buffer,
+    out: &Buffer,
+    vocab: usize,
+    topk: usize,
+    temperature: f32,
+    allow_eos: bool,
+    out_offset: usize,
+    noise_offset: usize,
+) {
+    k.run_params(
+        gpu,
+        key,
+        &[
+            vocab as u32,
+            topk as u32,
+            temperature.to_bits(),
+            ((out_offset as u32) << 1) | allow_eos as u32,
+            noise_offset as u32,
+        ],
+        &[logits, noise, out],
+        (1, 1, 1),
+    );
+}
+
+/// F32 GEMV with cached bind group: vectorized on Warp32 subgroup adapters,
+/// 16-byte loads on portable adapters when `k % 4 == 0`, scalar fallback else.
+pub fn f_gemv_cached(
+    k: &crate::gpu::Kernel,
+    gpu: &Gpu,
+    key: u64,
+    x: &Buffer,
+    w: &Buffer,
+    bias: &Buffer,
+    y: &Buffer,
+    n: usize,
+    kk: usize,
+) {
+    k.run_params(
+        gpu,
+        key,
+        &[1, n as u32, kk as u32, 0],
+        &[x, w, bias, y],
+        ((n as u32).div_ceil(8).max(1), 1, 1),
+    );
+}
+
 pub fn f_gemv(
     k: &crate::gpu::Kernel,
     gpu: &Gpu,
@@ -850,6 +1018,40 @@ pub fn f_qkv_attend(
             64,
             position as u32,
             heads as u32,
+            1u32, // compact GQA cache [cap, kv_heads*head_dim]
+        ],
+        &[qkv, cache_k, cache_v, attended, cos, sin],
+        (heads as u32, 1, 1),
+    );
+}
+
+/// Single-dispatch compact-GQA attention launcher (portable or subgroup).
+#[allow(clippy::too_many_arguments)]
+pub fn f_qkv_attend_compact(
+    k: &crate::gpu::Kernel,
+    gpu: &Gpu,
+    key: u64,
+    qkv: &Buffer,
+    cache_k: &Buffer,
+    cache_v: &Buffer,
+    attended: &Buffer,
+    cos: &Buffer,
+    sin: &Buffer,
+    position: usize,
+    heads: usize,
+    q_rows: usize,
+    kv_rows: usize,
+) {
+    k.run_params(
+        gpu,
+        key,
+        &[
+            q_rows as u32,
+            kv_rows as u32,
+            64,
+            position as u32,
+            heads as u32,
+            0u32,
         ],
         &[qkv, cache_k, cache_v, attended, cos, sin],
         (heads as u32, 1, 1),
@@ -922,6 +1124,27 @@ pub fn f_silu_down(
     );
 }
 
+/// Subgroup RMS_NORM launcher: one workgroup per row. Fallback is `rms_norm`.
+pub fn f_rms_subgroup(
+    k: &crate::gpu::Kernel,
+    gpu: &Gpu,
+    key: u64,
+    x: &Buffer,
+    w: &Buffer,
+    y: &Buffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) {
+    k.run_params(
+        gpu,
+        key,
+        &[rows as u32, cols as u32, eps.to_bits(), 0],
+        &[x, w, y],
+        (rows.max(1) as u32, 1, 1),
+    );
+}
+
 /// Fused decode-step attention block (one workgroup per query head).
 #[allow(clippy::too_many_arguments)]
 pub fn qkv_attend_f32(
@@ -943,6 +1166,7 @@ pub fn qkv_attend_f32(
         64u32,
         position as u32,
         heads as u32,
+        0u32,
     ]);
     gpu.dispatch_params(
         "qkv_attend_f32",
@@ -959,6 +1183,45 @@ pub fn qkv_attend_f32(
         &params,
         (heads as u32, 1, 1),
     );
+}
+
+/// Fused decode-step attention over a compact `[cap, kv_heads*D]` cache.
+#[allow(clippy::too_many_arguments)]
+pub fn qkv_attend_compact_f32(
+    gpu: &Gpu,
+    qkv: &Buffer,
+    cache_k: &Buffer,
+    cache_v: &Buffer,
+    attended: &Buffer,
+    cos: &Buffer,
+    sin: &Buffer,
+    position: usize,
+    heads: usize,
+    q_rows: usize,
+    kv_rows: usize,
+) {
+    let key = ((position as u64) << 16) | 0xCAFEu64;
+    if subgroup_enabled(gpu) {
+        let kernel = gpu.kernel_params(
+            "bb.qkv_attend_compact_sg",
+            shaders::QKV_ATTEND_COMPACT_SG_F32,
+            "ro,rw,rw,rw,ro,ro",
+        );
+        f_qkv_attend_compact(
+            &kernel, gpu, key, qkv, cache_k, cache_v, attended, cos, sin, position, heads, q_rows,
+            kv_rows,
+        );
+    } else {
+        let kernel = gpu.kernel_params(
+            "bb.qkv_attend_compact",
+            shaders::QKV_ATTEND_COMPACT_F32,
+            "ro,rw,rw,rw,ro,ro",
+        );
+        f_qkv_attend_compact(
+            &kernel, gpu, key, qkv, cache_k, cache_v, attended, cos, sin, position, heads, q_rows,
+            kv_rows,
+        );
+    }
 }
 
 /// GEMV with the residual add fused into the epilogue.
@@ -1191,6 +1454,37 @@ pub fn sample_topk_offset(
     out_offset: usize,
     noise_offset: usize,
 ) {
+    sample_topk_offset_shader(
+        gpu,
+        logits,
+        noise,
+        out,
+        vocab,
+        topk,
+        temperature,
+        allow_eos,
+        out_offset,
+        noise_offset,
+        None,
+    );
+}
+
+/// Explicit shader override for the S2.6 self-check: the runtime picks the
+/// subgroup twin when available, but the check still exercises both paths.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_topk_offset_shader(
+    gpu: &Gpu,
+    logits: &Buffer,
+    noise: &Buffer,
+    out: &Buffer,
+    vocab: usize,
+    topk: usize,
+    temperature: f32,
+    allow_eos: bool,
+    out_offset: usize,
+    noise_offset: usize,
+    shader: Option<&'static str>,
+) {
     let params = gpu.params_u32(&[
         vocab as u32,
         topk as u32,
@@ -1198,9 +1492,16 @@ pub fn sample_topk_offset(
         ((out_offset as u32) << 1) | allow_eos as u32,
         noise_offset as u32,
     ]);
+    let shader = shader.unwrap_or_else(|| {
+        if subgroup_enabled(gpu) {
+            shaders::SAMPLE_TOPK_F32_SG
+        } else {
+            shaders::SAMPLE_TOPK_F32
+        }
+    });
     gpu.dispatch_params(
         "sample_topk_f32",
-        shaders::SAMPLE_TOPK_F32,
+        shader,
         "main",
         &[(0, logits), (1, noise), (2, out)],
         &params,
@@ -1620,6 +1921,93 @@ fn qkv_attend_reference(
     )
 }
 
+/// n-head repeat for the compact-GQA self-check (f64-free, exact copy).
+fn cpu_ops_lite_repeat(x: &[f32], y: &mut [f32], frames: usize, heads: usize, head_dim: usize) {
+    let kv_heads = heads / 4;
+    let group = heads / kv_heads;
+    for t in 0..frames {
+        for h in 0..heads {
+            let src = (t * kv_heads + h / group) * head_dim;
+            let dst = (t * heads + h) * head_dim;
+            y[dst..dst + head_dim].copy_from_slice(&x[src..src + head_dim]);
+        }
+    }
+}
+
+/// f64 reference for compact-QA: same math as `qkv_attend_reference` but with a
+/// `[cap, kv_heads*D]` cache and one writer per KV group.
+#[allow(clippy::too_many_arguments)]
+fn qkv_attend_reference_compact(
+    qkv: &[f32],
+    cache_k: &[f32],
+    cache_v: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    position: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let q_dim = heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let group = heads / kv_heads;
+    let mut ck: Vec<f64> = cache_k.iter().map(|v| *v as f64).collect();
+    let mut cv: Vec<f64> = cache_v.iter().map(|v| *v as f64).collect();
+    let mut out = vec![0.0f32; q_dim];
+    let scale = 1.0 / (head_dim as f64).sqrt();
+    for head in 0..heads {
+        let kvh = head / group;
+        let qo = head * head_dim;
+        let ko = kvh * head_dim;
+        let mut q: Vec<f64> = (0..head_dim).map(|t| qkv[qo + t] as f64).collect();
+        let mut k: Vec<f64> = (0..head_dim).map(|t| qkv[q_dim + ko + t] as f64).collect();
+        let v: Vec<f64> = (0..head_dim)
+            .map(|t| qkv[q_dim + kv_dim + ko + t] as f64)
+            .collect();
+        for t in 0..head_dim / 2 {
+            let c = cos[position * head_dim + t] as f64;
+            let sn = sin[position * head_dim + t] as f64;
+            let (ha, hb) = (q[t], q[t + head_dim / 2]);
+            q[t] = ha * c - hb * sn;
+            q[t + head_dim / 2] = hb * c + ha * sn;
+            let (ka, kb) = (k[t], k[t + head_dim / 2]);
+            k[t] = ka * c - kb * sn;
+            k[t + head_dim / 2] = kb * c + ka * sn;
+        }
+        if head % group == 0 {
+            for t in 0..head_dim {
+                ck[position * kv_dim + ko + t] = k[t];
+                cv[position * kv_dim + ko + t] = v[t];
+            }
+        }
+        let len = position + 1;
+        let scores: Vec<f64> = (0..len)
+            .map(|j| {
+                let mut acc = 0.0;
+                for i in 0..head_dim {
+                    acc += q[i] * ck[j * kv_dim + ko + i];
+                }
+                acc * scale
+            })
+            .collect();
+        let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        for t in 0..head_dim {
+            let mut acc = 0.0;
+            for j in 0..len {
+                acc += exps[j] / sum * cv[j * kv_dim + ko + t];
+            }
+            out[qo + t] = acc as f32;
+        }
+    }
+    (
+        out,
+        ck.iter().map(|v| *v as f32).collect(),
+        cv.iter().map(|v| *v as f32).collect(),
+    )
+}
+
 /// Run every GPU-vs-CPU operator check on `gpu`. The caller serialises it (one
 /// GPU process at a time).
 pub fn self_check(gpu: &Gpu) -> CheckReport {
@@ -1654,6 +2042,23 @@ pub fn self_check(gpu: &Gpu) -> CheckReport {
             "layer_norm (4x512)",
             expect_close("layer_norm", &got, &want),
         );
+
+        if gpu.caps().has_subgroup {
+            let sy = gpu.empty("check.rms.sg", rows * cols);
+            let sgk = gpu.kernel_params(
+                "check.rms_subgroup",
+                shaders::RMS_NORM_F32_SUBGROUP,
+                "ro,ro,rw",
+            );
+            f_rms_subgroup(&sgk, gpu, 1, &xb, &wb, &sy, rows, cols, EPS);
+            let sg_got = gpu.download(&sy, rows * cols);
+            let mut sg_want = vec![0.0f32; rows * cols];
+            crate::cpu_ops::rms_norm(&x, &w, &mut sg_want, rows, cols, EPS);
+            report.record(
+                "rms_norm subgroup vs portable",
+                expect_close("rms_norm_sg", &sg_got, &sg_want),
+            );
+        }
     }
 
     // ---- linear: m = 1 (GEMV), 4 (row kernel), 20 (tiled) ----------------
@@ -1818,6 +2223,27 @@ pub fn self_check(gpu: &Gpu) -> CheckReport {
             expect_close("gemv_add_bf16", &got, &want),
         );
 
+        let oga = gpu.empty("check.oga.y", n);
+        let ogak = gpu.kernel_params(
+            "check.gemv_add_bf16_ordered",
+            shaders::GEMV_ADD_BF16_F32,
+            "ro,ro,ro,rw",
+        );
+        f_gemv_add(&ogak, gpu, 1, &xb, &wb, &rb, &oga, n, hidden);
+        let ogot = gpu.download(&oga, n);
+        let bf_wide: Vec<f32> = w_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect();
+        let mut owant = vec![0.0f32; n];
+        crate::cpu_ops::gemv_add(&x, &bf_wide, &res, &mut owant, hidden, n);
+        report.record(
+            "gemv_add bf16 ordered",
+            expect_close("gemv_add_bf16_ordered", &ogot, &owant),
+        );
+
         // Plain bf16 GEMV. The fused launcher passes `has_bias = 0` (the decode
         // graph supplies a zero bias buffer), so the reference is a bare dot.
         let bias = vec![0.0f32; n];
@@ -1843,6 +2269,49 @@ pub fn self_check(gpu: &Gpu) -> CheckReport {
             *slot = (acc + bias[row] as f64) as f32;
         }
         report.record("gemv_bf16 (n=2051)", expect_close("gemv_bf16", &got, &want));
+
+        // Ordered bf16 GEMV: widened in the same scalar order as GEMV_F32, so
+        // greedy argmax decisions cannot move.
+        let ob = gpu.upload_u32("check.gbo.w", &w_words);
+        let obias = gpu.upload("check.gbo.b", &bias);
+        let oy = gpu.empty("check.gbo.y", n);
+        let okernel = gpu.kernel_params(
+            "check.gemv_bf16_ordered",
+            shaders::GEMV_BF16_F32,
+            "ro,ro,ro,rw",
+        );
+        f_gemv(&okernel, gpu, 1, &xb, &ob, &obias, &oy, n, hidden);
+        let ogot = gpu.download(&oy, n);
+        let mut owant = vec![0.0f32; n];
+        for (row, slot) in owant.iter_mut().enumerate() {
+            let mut acc = 0.0f32;
+            for c in 0..hidden {
+                acc += x[c] * bf[row * hidden + c];
+            }
+            *slot = acc;
+        }
+        report.record(
+            "gemv bf16 ordered",
+            expect_close("gemv_bf16_ordered", &ogot, &owant),
+        );
+
+        // Ordered fused norm+GEMV: compare against an f32 CPU dot over the
+        // same widened weights, using the same norm reduction.
+        let onormb = gpu.upload("check.ongb.nw", &norm_w);
+        let oqkv = gpu.empty("check.ongb.y", n);
+        let ongk = gpu.kernel_params(
+            "check.norm_gemv_bf16_ordered",
+            shaders::NORM_GEMV_BF16_F32,
+            "ro,ro,ro,rw",
+        );
+        f_norm_gemv(&ongk, gpu, 1, &xb, &onormb, &ob, &oqkv, n, hidden, EPS);
+        let ogot = gpu.download(&oqkv, n);
+        let mut owant2 = vec![0.0f32; n];
+        crate::cpu_ops::rms_norm_gemv(&x, &norm_w, &bf, None, &mut owant2, hidden, n, EPS);
+        report.record(
+            "norm_gemv bf16 ordered",
+            expect_close("norm_gemv_bf16_ordered", &ogot, &owant2),
+        );
     }
     {
         let x = rng.vec(hidden);
@@ -1891,6 +2360,54 @@ pub fn self_check(gpu: &Gpu) -> CheckReport {
             expect_close("norm_gateup_bf16", &got, &want),
         );
 
+        let ogub = gpu.empty("check.ogub.y", 2 * inter);
+        let oguk = gpu.kernel_params(
+            "check.norm_gateup_bf16_ordered",
+            shaders::NORM_GATEUP_BF16_F32,
+            "ro,ro,ro,ro,rw",
+        );
+        f_norm_gateup(
+            &oguk, gpu, 1, &xb, &nwb, &gw, &uw, &ogub, inter, hidden, EPS,
+        );
+        let ogot = gpu.download(&ogub, 2 * inter);
+        let mut owant = vec![0.0f32; 2 * inter];
+        let gate_bf: Vec<f32> = gate_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect();
+        let up_bf: Vec<f32> = up_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect();
+        crate::cpu_ops::rms_norm_gemv(
+            &x,
+            &norm_w,
+            &gate_bf,
+            None,
+            &mut owant[..inter],
+            hidden,
+            inter,
+            EPS,
+        );
+        crate::cpu_ops::rms_norm_gemv(
+            &x,
+            &norm_w,
+            &up_bf,
+            None,
+            &mut owant[inter..],
+            hidden,
+            inter,
+            EPS,
+        );
+        report.record(
+            "norm_gateup bf16 ordered",
+            expect_close("norm_gateup_bf16_ordered", &ogot, &owant),
+        );
+
         let gate_up = rng.vec(2 * inter);
         let down_w = rng.vec(hidden * inter);
         let (down_bytes, down_words) = pack_bf16(&down_w);
@@ -1919,6 +2436,35 @@ pub fn self_check(gpu: &Gpu) -> CheckReport {
         report.record(
             "silu_down bf16",
             expect_close("silu_down_bf16", &got, &want),
+        );
+
+        let osd = gpu.empty("check.osd.out", hidden);
+        let osdk = gpu.kernel_params(
+            "check.silu_down_bf16_ordered",
+            shaders::SILU_DOWN_BF16_F32,
+            "ro,ro,ro,rw",
+        );
+        f_silu_down(&osdk, gpu, 1, &gub, &dw, &x1b, &osd, inter, hidden);
+        let ogot = gpu.download(&osd, hidden);
+        let down_bf: Vec<f32> = down_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect();
+        let mut owant = vec![0.0f32; hidden];
+        crate::cpu_ops::silu_gemv(
+            &gate_up[..inter],
+            &gate_up[inter..],
+            &down_bf,
+            &x1,
+            &mut owant,
+            inter,
+            hidden,
+        );
+        report.record(
+            "silu_down bf16 ordered",
+            expect_close("silu_down_bf16_ordered", &ogot, &owant),
         );
     }
 
@@ -1958,6 +2504,108 @@ pub fn self_check(gpu: &Gpu) -> CheckReport {
         );
     }
 
+    // ---- compact GQA qkv_attend: cache append + attended vs f64 CPU -------
+    {
+        let heads = crate::lm::HEADS;
+        let head_dim = crate::lm::HEAD_DIM;
+        let kv_heads = crate::lm::KV_HEADS;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let capacity = 64usize;
+        let position = 7usize;
+        let qkv = rng.vec(q_dim + 2 * kv_dim);
+        let cache_k = rng.vec(capacity * kv_dim);
+        let cache_v = rng.vec(capacity * kv_dim);
+        let (cos, sin) = crate::lm::backbone::rope_table(&(0..capacity).collect::<Vec<_>>());
+        let qkvb = gpu.upload("check.cqa.qkv", &qkv);
+        let kc = gpu.upload("check.cqa.k", &cache_k);
+        let vc = gpu.upload("check.cqa.v", &cache_v);
+        let outb = gpu.empty("check.cqa.out", q_dim);
+        let cosb = gpu.upload("check.cqa.cos", &cos);
+        let sinb = gpu.upload("check.cqa.sin", &sin);
+        let kernel = gpu.kernel_params(
+            "check.cqa",
+            shaders::QKV_ATTEND_COMPACT_F32,
+            "ro,rw,rw,rw,ro,ro",
+        );
+        f_qkv_attend_compact(
+            &kernel, gpu, 1, &qkvb, &kc, &vc, &outb, &cosb, &sinb, position, heads, q_dim, kv_dim,
+        );
+        let got = gpu.download(&outb, q_dim);
+        let (want, want_k, want_v) = qkv_attend_reference_compact(
+            &qkv, &cache_k, &cache_v, &cos, &sin, position, heads, kv_heads, head_dim,
+        );
+        report.record(
+            "qkv_attend compact GQA",
+            expect_close("compact qkv", &got, &want),
+        );
+        let got_k = gpu.download(&kc, capacity * kv_dim);
+        let got_v = gpu.download(&vc, capacity * kv_dim);
+        report.record(
+            "qkv_attend compact cache append",
+            expect_close("compact cache_k", &got_k, &want_k)
+                .and_then(|note| expect_close("compact cache_v", &got_v, &want_v).map(|_| note)),
+        );
+    }
+    // ---- compact GQA KV cache: prefill + decode vs expanded layout --------
+    {
+        let (frames, heads, head_dim, kv_heads) = (8usize, 8usize, 64usize, 2usize);
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let q = rng.vec(frames * q_dim);
+        let k = rng.vec(frames * kv_dim);
+        let v = rng.vec(frames * kv_dim);
+        let mut k_exp = vec![0.0f32; frames * q_dim];
+        let mut v_exp = vec![0.0f32; frames * q_dim];
+        cpu_ops_lite_repeat(&k, &mut k_exp, frames, heads, head_dim);
+        cpu_ops_lite_repeat(&v, &mut v_exp, frames, heads, head_dim);
+        let (qb, kb, vb) = (
+            gpu.upload("check.cg.q", &q),
+            gpu.upload("check.cg.k", &k),
+            gpu.upload("check.cg.v", &v),
+        );
+        let ob = gpu.empty("check.cg.out", frames * q_dim);
+        attention_compact_gqa(
+            gpu,
+            &qb,
+            &kb,
+            &vb,
+            &ob,
+            frames,
+            heads,
+            head_dim,
+            kv_heads,
+            usize::MAX,
+        );
+        let got = gpu.download(&ob, frames * q_dim);
+        let mut want = vec![0.0f32; frames * q_dim];
+        crate::cpu_ops::attention(
+            &q,
+            &k_exp,
+            &v_exp,
+            &mut want,
+            frames,
+            heads,
+            head_dim,
+            usize::MAX,
+        );
+        report.record(
+            "attention compact GQA prefill",
+            expect_close("compact prefill", &got, &want),
+        );
+
+        let q1 = rng.vec(q_dim);
+        let qb1 = gpu.upload("check.cgd.q", &q1);
+        let ob1 = gpu.empty("check.cgd.out", q_dim);
+        attention_compact_decode(gpu, &qb1, &kb, &vb, &ob1, frames, heads, head_dim, kv_heads);
+        let got = gpu.download(&ob1, q_dim);
+        let mut want = vec![0.0f32; q_dim];
+        crate::cpu_ops::attention_decode(&q1, &k_exp, &v_exp, &mut want, frames, heads, head_dim);
+        report.record(
+            "attention compact GQA decode",
+            expect_close("compact decode", &got, &want),
+        );
+    }
     // ---- attention: full causal and sliding window ------------------------
     for window in [usize::MAX, 3] {
         let (frames, heads, head_dim) = (8usize, 2usize, 64usize);
@@ -2076,6 +2724,333 @@ pub fn self_check(gpu: &Gpu) -> CheckReport {
         report.record("snake_beta_cl", expect_close("snake_beta", &got, &want));
     }
 
+    // ---- S2.6: online-softmax attention across multi-tile positions -------
+    {
+        let (heads, head_dim, kv_heads) =
+            (crate::lm::HEADS, crate::lm::HEAD_DIM, crate::lm::KV_HEADS);
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let capacity = 512usize;
+        let qkv = rng.vec(q_dim + 2 * kv_dim);
+        let (cos, sin) = crate::lm::backbone::rope_table(&(0..capacity).collect::<Vec<_>>());
+        let qkvb = gpu.upload("check.s26.qkv", &qkv);
+        let cosb = gpu.upload("check.s26.cos", &cos);
+        let sinb = gpu.upload("check.s26.sin", &sin);
+        for (shader_name, shader) in [
+            ("QKV_ATTEND_COMPACT_F32", shaders::QKV_ATTEND_COMPACT_F32),
+            (
+                "QKV_ATTEND_COMPACT_SG_F32",
+                shaders::QKV_ATTEND_COMPACT_SG_F32,
+            ),
+        ] {
+            if shader_name.contains("_SG_") && !gpu.caps().has_subgroup {
+                continue;
+            }
+            // Build the cache with the same kernel under test, one row per
+            // position, so both sides see identical prior K/V rows.
+            let cache_k = vec![0.0f32; capacity * kv_dim];
+            let cache_v = vec![0.0f32; capacity * kv_dim];
+            let kc = gpu.upload("check.s26.k", &cache_k);
+            let vc = gpu.upload("check.s26.v", &cache_v);
+            let mut ck_ref = cache_k.clone();
+            let mut cv_ref = cache_v.clone();
+            let scratch = gpu.empty("check.s26.att.scratch", q_dim);
+            let kernel = gpu.kernel_params("check.s26.att", shader, "ro,rw,rw,rw,ro,ro");
+            for pre in 0..=500usize {
+                let pre_key = 0x8000_0000u64 | pre as u64;
+                f_qkv_attend_compact(
+                    &kernel, gpu, pre_key, &qkvb, &kc, &vc, &scratch, &cosb, &sinb, pre, heads,
+                    q_dim, kv_dim,
+                );
+                let (_, krow, vrow) = qkv_attend_reference_compact(
+                    &qkv, &ck_ref, &cv_ref, &cos, &sin, pre, heads, kv_heads, head_dim,
+                );
+                ck_ref = krow;
+                cv_ref = vrow;
+                if [0usize, 15, 63, 64, 150, 500].contains(&pre) {
+                    let outb = gpu.empty("check.s26.att", q_dim);
+                    let att_key = 0x9000_0000u64 | pre as u64;
+                    f_qkv_attend_compact(
+                        &kernel, gpu, att_key, &qkvb, &kc, &vc, &outb, &cosb, &sinb, pre, heads,
+                        q_dim, kv_dim,
+                    );
+                    let got = gpu.download(&outb, q_dim);
+                    let (want, _, _) = qkv_attend_reference_compact(
+                        &qkv, &ck_ref, &cv_ref, &cos, &sin, pre, heads, kv_heads, head_dim,
+                    );
+                    report.record(
+                        &format!("{shader_name} (pos={pre})"),
+                        expect_close(shader_name, &got, &want),
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- S2.6: Warp32 row-per-warp vectorized kernels vs CPU/f64 ----------
+    if warp32_subgroup_enabled(gpu) {
+        let n = crate::lm::AUDIO_VOCAB;
+        let vec_x = rng.vec(hidden);
+        let vec_w = rng.vec(n * hidden);
+        let vec_bias = vec![0.0f32; n];
+        let vec_xb = gpu.upload("check.s26.vx", &vec_x);
+        let vec_wb = gpu.upload("check.s26.vw", &vec_w);
+        let vec_bb = gpu.upload("check.s26.vb", &vec_bias);
+        let vec_yb = gpu.empty("check.s26.vy", n);
+        let vec_k = gpu.kernel_params("check.s26.vec4", shaders::GEMV_VEC4_F32_SG, "ro,ro,ro,rw");
+        f_gemv(
+            &vec_k, gpu, 1, &vec_xb, &vec_wb, &vec_bb, &vec_yb, n, hidden,
+        );
+        let mut vec_want = vec![0.0f32; n];
+        crate::cpu_ops::linear(
+            &vec_x,
+            &vec_w,
+            Some(&vec_bias),
+            &mut vec_want,
+            (1, n, hidden),
+        );
+        report.record(
+            "gemv_vec4_f32 SG (n=2051)",
+            expect_close("gemv_vec4_sg", &gpu.download(&vec_yb, n), &vec_want),
+        );
+
+        let res = rng.vec(n);
+        let resb = gpu.upload("check.s26.ga.res", &res);
+        let ga_yb = gpu.empty("check.s26.ga.y", n);
+        let ga_k = gpu.kernel_params("check.s26.ga", shaders::GEMV_ADD_F32_SG, "ro,ro,ro,rw");
+        f_gemv_add(&ga_k, gpu, 1, &vec_xb, &vec_wb, &resb, &ga_yb, n, hidden);
+        let mut ga_want = vec![0.0f32; n];
+        crate::cpu_ops::gemv_add(&vec_x, &vec_w, &res, &mut ga_want, hidden, n);
+        report.record(
+            "gemv_add_f32 SG (n=2051)",
+            expect_close("gemv_add_sg", &gpu.download(&ga_yb, n), &ga_want),
+        );
+
+        let norm_w = rng.positive(hidden, 1.0);
+        let nwb = gpu.upload("check.s26.ng.nw", &norm_w);
+        let ng_yb = gpu.empty("check.s26.ng.y", n);
+        let ng_k = gpu.kernel_params("check.s26.ng", shaders::NORM_GEMV_F32_SG, "ro,ro,ro,rw");
+        f_norm_gemv_f32(
+            &ng_k, gpu, 1, &vec_xb, &nwb, &vec_wb, &ng_yb, n, hidden, EPS,
+        );
+        let mut ng_want = vec![0.0f32; n];
+        crate::cpu_ops::rms_norm_gemv(&vec_x, &norm_w, &vec_w, None, &mut ng_want, hidden, n, EPS);
+        report.record(
+            "norm_gemv_f32 SG (n=2051)",
+            expect_close("norm_gemv_sg", &gpu.download(&ng_yb, n), &ng_want),
+        );
+
+        let gate_w = rng.vec(inter * hidden);
+        let up_w = rng.vec(inter * hidden);
+        let gw = gpu.upload("check.s26.gu.g", &gate_w);
+        let uw = gpu.upload("check.s26.gu.u", &up_w);
+        let gu_yb = gpu.empty("check.s26.gu.y", 2 * inter);
+        let gu_k = gpu.kernel_params(
+            "check.s26.gu",
+            shaders::NORM_GATEUP_F32_SG,
+            "ro,ro,ro,ro,rw",
+        );
+        f_norm_gateup(
+            &gu_k, gpu, 1, &vec_xb, &nwb, &gw, &uw, &gu_yb, inter, hidden, EPS,
+        );
+        let mut gu_want = vec![0.0f32; 2 * inter];
+        crate::cpu_ops::rms_norm_gemv(
+            &vec_x,
+            &norm_w,
+            &gate_w,
+            None,
+            &mut gu_want[..inter],
+            hidden,
+            inter,
+            EPS,
+        );
+        crate::cpu_ops::rms_norm_gemv(
+            &vec_x,
+            &norm_w,
+            &up_w,
+            None,
+            &mut gu_want[inter..],
+            hidden,
+            inter,
+            EPS,
+        );
+        report.record(
+            "norm_gateup_f32 SG",
+            expect_close("norm_gateup_sg", &gpu.download(&gu_yb, 2 * inter), &gu_want),
+        );
+
+        let gate_up = rng.vec(2 * inter);
+        let down_w = rng.vec(hidden * inter);
+        let x1 = rng.vec(hidden);
+        let gub = gpu.upload("check.s26.sd.gu", &gate_up);
+        let dw = gpu.upload("check.s26.sd.w", &down_w);
+        let x1b = gpu.upload("check.s26.sd.x1", &x1);
+        let sd_yb = gpu.empty("check.s26.sd.y", hidden);
+        let sd_k = gpu.kernel_params("check.s26.sd", shaders::SILU_DOWN_F32_SG, "ro,ro,ro,rw");
+        f_silu_down(&sd_k, gpu, 1, &gub, &dw, &x1b, &sd_yb, inter, hidden);
+        let mut sd_want = vec![0.0f32; hidden];
+        crate::cpu_ops::silu_gemv(
+            &gate_up[..inter],
+            &gate_up[inter..],
+            &down_w,
+            &x1,
+            &mut sd_want,
+            inter,
+            hidden,
+        );
+        report.record(
+            "silu_down_f32 SG",
+            expect_close("silu_down_sg", &gpu.download(&sd_yb, hidden), &sd_want),
+        );
+
+        // BF16 Warp32 variants. The CPU reference widens the packed weights.
+        let (wbf_bytes, wbf_words) = pack_bf16(&vec_w);
+        let wbf_b = gpu.upload_u32("check.s26.bw", &wbf_words);
+        let bf: Vec<f32> = wbf_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect();
+        let bv_yb = gpu.empty("check.s26.bv.y", n);
+        let bv_k = gpu.kernel_params("check.s26.bv", shaders::GEMV_BF16_SG, "ro,ro,ro,rw");
+        f_gemv(&bv_k, gpu, 1, &vec_xb, &wbf_b, &vec_bb, &bv_yb, n, hidden);
+        let mut bv_want = vec![0.0f32; n];
+        for (row, slot) in bv_want.iter_mut().enumerate() {
+            let mut acc = 0.0f64;
+            for c in 0..hidden {
+                acc += vec_x[c] as f64 * bf[row * hidden + c] as f64;
+            }
+            *slot = acc as f32;
+        }
+        report.record(
+            "gemv_bf16 SG (n=2051)",
+            expect_close("gemv_bf16_sg", &gpu.download(&bv_yb, n), &bv_want),
+        );
+
+        let bng_yb = gpu.empty("check.s26.bng.y", n);
+        let bng_k = gpu.kernel_params("check.s26.bng", shaders::NORM_GEMV_BF16_SG, "ro,ro,ro,rw");
+        f_norm_gemv(
+            &bng_k, gpu, 1, &vec_xb, &nwb, &wbf_b, &bng_yb, n, hidden, EPS,
+        );
+        let mut bng_want = vec![0.0f32; n];
+        crate::cpu_ops::rms_norm_gemv(&vec_x, &norm_w, &bf, None, &mut bng_want, hidden, n, EPS);
+        report.record(
+            "norm_gemv_bf16 SG (n=2051)",
+            expect_close("norm_gemv_bf16_sg", &gpu.download(&bng_yb, n), &bng_want),
+        );
+
+        let bag_yb = gpu.empty("check.s26.bag.y", n);
+        let bag_k = gpu.kernel_params("check.s26.bag", shaders::GEMV_ADD_BF16_SG, "ro,ro,ro,rw");
+        f_gemv_add(&bag_k, gpu, 1, &vec_xb, &wbf_b, &resb, &bag_yb, n, hidden);
+        let mut bag_want = vec![0.0f32; n];
+        crate::cpu_ops::gemv_add_bf16(&vec_x, &wbf_bytes, &res, &mut bag_want, hidden, n);
+        report.record(
+            "gemv_add_bf16 SG (n=2051)",
+            expect_close("gemv_add_bf16_sg", &gpu.download(&bag_yb, n), &bag_want),
+        );
+
+        let (gb_bytes, gb_words) = pack_bf16(&gate_w);
+        let (gu_bytes, gu_words) = pack_bf16(&up_w);
+        let gb_b = gpu.upload_u32("check.s26.bgu.g", &gb_words);
+        let gu_b = gpu.upload_u32("check.s26.bgu.u", &gu_words);
+        let bgu_yb = gpu.empty("check.s26.bgu.y", 2 * inter);
+        let bgu_k = gpu.kernel_params(
+            "check.s26.bgu",
+            shaders::NORM_GATEUP_BF16_SG,
+            "ro,ro,ro,ro,rw",
+        );
+        f_norm_gateup(
+            &bgu_k, gpu, 1, &vec_xb, &nwb, &gb_b, &gu_b, &bgu_yb, inter, hidden, EPS,
+        );
+        let gate_bf: Vec<f32> = gb_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect();
+        let up_bf: Vec<f32> = gu_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect();
+        let mut bgu_want = vec![0.0f32; 2 * inter];
+        crate::cpu_ops::rms_norm_gemv(
+            &vec_x,
+            &norm_w,
+            &gate_bf,
+            None,
+            &mut bgu_want[..inter],
+            hidden,
+            inter,
+            EPS,
+        );
+        crate::cpu_ops::rms_norm_gemv(
+            &vec_x,
+            &norm_w,
+            &up_bf,
+            None,
+            &mut bgu_want[inter..],
+            hidden,
+            inter,
+            EPS,
+        );
+        report.record(
+            "norm_gateup_bf16 SG",
+            expect_close(
+                "norm_gateup_bf16_sg",
+                &gpu.download(&bgu_yb, 2 * inter),
+                &bgu_want,
+            ),
+        );
+
+        let (sdb_bytes, sdb_words) = pack_bf16(&down_w);
+        let sdb_b = gpu.upload_u32("check.s26.bsd.w", &sdb_words);
+        let bsd_yb = gpu.empty("check.s26.bsd.y", hidden);
+        let bsd_k = gpu.kernel_params("check.s26.bsd", shaders::SILU_DOWN_BF16_SG, "ro,ro,ro,rw");
+        f_silu_down(&bsd_k, gpu, 1, &gub, &sdb_b, &x1b, &bsd_yb, inter, hidden);
+        let mut bsd_want = vec![0.0f32; hidden];
+        crate::cpu_ops::silu_gemv_bf16(
+            &gate_up[..inter],
+            &gate_up[inter..],
+            &sdb_bytes,
+            &x1,
+            &mut bsd_want,
+            inter,
+            hidden,
+        );
+        report.record(
+            "silu_down_bf16 SG",
+            expect_close(
+                "silu_down_bf16_sg",
+                &gpu.download(&bsd_yb, hidden),
+                &bsd_want,
+            ),
+        );
+    }
+
+    // ---- S2.6: Kernel cache must rebind when the same key gets new buffers -
+    {
+        let src = gpu.upload("check.rebind.src", &[7.0f32, 9.0]);
+        let first = gpu.empty("check.rebind.first", 2);
+        let second = gpu.empty("check.rebind.second", 2);
+        let k = gpu.kernel_params("check.rebind", shaders::COPY_F32, "ro,rw");
+        let params = [2u32];
+        k.run_params(gpu, 0x7777, &params, &[&src, &first], (1, 1, 1));
+        k.run_params(gpu, 0x7777, &params, &[&src, &second], (1, 1, 1));
+        let got_first = gpu.download(&first, 2);
+        let got_second = gpu.download(&second, 2);
+        report.record(
+            "kernel cache rebind",
+            if got_first == [7.0, 9.0] && got_second == [7.0, 9.0] {
+                Ok("both output buffers written".to_string())
+            } else {
+                Err(format!("first {got_first:?}, second {got_second:?}"))
+            },
+        );
+    }
+
     // ---- top-k sampler: the token must match exactly, not approximately --
     for topk in [1usize, 10, 50] {
         let vocab = crate::lm::AUDIO_VOCAB;
@@ -2095,6 +3070,71 @@ pub fn self_check(gpu: &Gpu) -> CheckReport {
             };
             report.record(&format!("sample_topk (k={topk}, eos={allow_eos})"), result);
         }
+    }
+    if gpu.caps().has_subgroup {
+        for topk in [1usize, 10, 50] {
+            let vocab = crate::lm::AUDIO_VOCAB;
+            let logits = rng.vec(vocab);
+            let noise = rng.exp1(vocab);
+            let lb = gpu.upload("check.topk.sg.logits", &logits);
+            let nb = gpu.upload("check.topk.sg.noise", &noise);
+            let outb = gpu.upload_u32("check.topk.sg.out", &[u32::MAX; 1]);
+            for allow_eos in [true, false] {
+                sample_topk_offset_shader(
+                    gpu,
+                    &lb,
+                    &nb,
+                    &outb,
+                    vocab,
+                    topk,
+                    0.9,
+                    allow_eos,
+                    0,
+                    0,
+                    Some(shaders::SAMPLE_TOPK_F32_SG),
+                );
+                let got = gpu.download_u32(&outb, 1)[0];
+                let result =
+                    match crate::lm::sample::sample_topk(&logits, 0.9, topk, allow_eos, &noise) {
+                        Ok(want) if want == got => Ok(String::new()),
+                        Ok(want) => Err(format!("SG GPU picked {got}, CPU picked {want}")),
+                        Err(err) => Err(format!("cpu sampler: {err}")),
+                    };
+                report.record(
+                    &format!("sample_topk SG (k={topk}, eos={allow_eos})"),
+                    result,
+                );
+            }
+        }
+        // Equal logits and equal noise: the lowest index must win the argmax.
+        let vocab = crate::lm::AUDIO_VOCAB;
+        let logits = vec![1.0f32; vocab];
+        let noise = vec![1.0f32; vocab];
+        let lb = gpu.upload("check.topk.tie.logits", &logits);
+        let nb = gpu.upload("check.topk.tie.noise", &noise);
+        let outb = gpu.upload_u32("check.topk.tie.out", &[u32::MAX; 1]);
+        sample_topk_offset_shader(
+            gpu,
+            &lb,
+            &nb,
+            &outb,
+            vocab,
+            50,
+            1.0,
+            true,
+            0,
+            0,
+            Some(shaders::SAMPLE_TOPK_F32_SG),
+        );
+        let got = gpu.download_u32(&outb, 1)[0];
+        report.record(
+            "sample_topk SG tie-break",
+            if got == 0 {
+                Ok(String::new())
+            } else {
+                Err(format!("lowest index: expected 0, got {got}"))
+            },
+        );
     }
 
     report

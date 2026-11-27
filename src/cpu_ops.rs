@@ -688,7 +688,7 @@ pub fn qkv_attend_bf16(x: &[f32], norm_w: &[f32], qkv_w: &[u8], cache_k: &mut [f
                        cols: usize, eps: f32) {
     let q_rows = heads * head_dim;
     let kv_rows = kv_heads * head_dim;
-    let stride = q_rows;
+    let stride = kv_heads * head_dim;  // compact GQA cache layout
     let scale = 1.0 / (head_dim as f32).sqrt();
     let kv_per_head = heads / kv_heads;
 
@@ -704,46 +704,55 @@ pub fn qkv_attend_bf16(x: &[f32], norm_w: &[f32], qkv_w: &[u8], cache_k: &mut [f
     let len_hist = position;
     let (hist_k, cur_k) = cache_k.split_at_mut(position * stride);
     let (hist_v, cur_v) = cache_v.split_at_mut(position * stride);
+    // One writer per KV head: precompute k/v once, then let every query head
+    // read the shared slots. `for_each_mut` allows the single initial write.
+    let mut kv_slots = Vec::with_capacity(kv_heads);
+    for kvh in 0..kv_heads {
+        let ko = kvh * head_dim;
+        let mut k = vec![0.0f32; head_dim];
+        let mut v = vec![0.0f32; head_dim];
+        for (i, kvv) in k.iter_mut().enumerate() {
+            let row = (q_rows + ko + i) * cols * 2;
+            *kvv = dot_bf16(&normed, &qkv_w[row..row + cols * 2], cols);
+        }
+        for (i, kvv) in v.iter_mut().enumerate() {
+            let row = (q_rows + kv_rows + ko + i) * cols * 2;
+            *kvv = dot_bf16(&normed, &qkv_w[row..row + cols * 2], cols);
+        }
+        for j in 0..head_dim / 2 {
+            let (c, sn) = (cos[j], sin[j]);
+            let (ka, kb) = (k[j], k[j + head_dim / 2]);
+            k[j] = ka * c - kb * sn;
+            k[j + head_dim / 2] = kb * c + ka * sn;
+        }
+        cur_k[ko..ko + head_dim].copy_from_slice(&k);
+        cur_v[ko..ko + head_dim].copy_from_slice(&v);
+        kv_slots.push((k, v));
+    }
     attended.par_chunks_mut(head_dim).enumerate().take(heads)
-        .zip(cur_k.par_chunks_mut(head_dim)).zip(cur_v.par_chunks_mut(head_dim))
-        .for_each(|(((h, out), k_slot), v_slot)| {
+        .for_each(|(h, out)| {
+        let kvh = h / kv_per_head;
+        let kv_head_off = kvh * head_dim;
+        let (k_slot, v_slot) = &kv_slots[kvh];
         let qo = h * head_dim;
         let mut q = vec![0.0f32; head_dim];
         for (i, qv) in q.iter_mut().enumerate() {
             let row = (qo + i) * cols * 2;
             *qv = dot_bf16(&normed, &qkv_w[row..row + cols * 2], cols);
         }
-        // The four query heads sharing a KV head each re-project its rows.
-        let kvh = h / kv_per_head;
-        let mut k = vec![0.0f32; head_dim];
-        let mut v = vec![0.0f32; head_dim];
-        for (i, kvv) in k.iter_mut().enumerate() {
-            let row = (q_rows + kvh * head_dim + i) * cols * 2;
-            *kvv = dot_bf16(&normed, &qkv_w[row..row + cols * 2], cols);
-        }
-        for (i, kvv) in v.iter_mut().enumerate() {
-            let row = (q_rows + kv_rows + kvh * head_dim + i) * cols * 2;
-            *kvv = dot_bf16(&normed, &qkv_w[row..row + cols * 2], cols);
-        }
-        // Rope this position's q and k in place (rotate-half, table-driven).
+        // Rope this query head in place (rotate-half, table-driven).
         for j in 0..head_dim / 2 {
-            let (c, s) = (cos[j], sin[j]);
+            let (c, sn) = (cos[j], sin[j]);
             let (a, b) = (q[j], q[j + head_dim / 2]);
-            q[j] = a * c - b * s;
-            q[j + head_dim / 2] = b * c + a * s;
-            let (a, b) = (k[j], k[j + head_dim / 2]);
-            k[j] = a * c - b * s;
-            k[j + head_dim / 2] = b * c + a * s;
+            q[j] = a * c - b * sn;
+            q[j + head_dim / 2] = b * c + a * sn;
         }
-        // Append to the cache at this position, in the expanded q-head layout.
-        k_slot.copy_from_slice(&k);
-        v_slot.copy_from_slice(&v);
         // Attend over rows 0..=position: history from the cache, the current row
         // (just appended) from this task's own slot.
         let mut scores = vec![0.0f32; len_hist + 1];
         let mut maxs = f32::NEG_INFINITY;
         for (j, score) in scores.iter_mut().enumerate().take(len_hist) {
-            let ko = j * stride + qo;
+            let ko = j * stride + kv_head_off;
             let mut acc = 0.0f32;
             for i in 0..head_dim {
                 acc += q[i] * hist_k[ko + i];
@@ -769,7 +778,7 @@ pub fn qkv_attend_bf16(x: &[f32], norm_w: &[f32], qkv_w: &[u8], cache_k: &mut [f
         for i in 0..head_dim {
             let mut acc = 0.0f32;
             for (j, score) in scores.iter().enumerate() {
-                let vv = if j < len_hist { &hist_v[j * stride + qo + i] } else { &v_slot[i] };
+                let vv = if j < len_hist { &hist_v[j * stride + kv_head_off + i] } else { &v_slot[i] };
                 acc += score * vv;
             }
             out[i] = acc * inv;

@@ -474,12 +474,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 /// limit - the array used to be 256 entries and silently corrupted workgroup
 /// memory for any prompt longer than that (a 500-token text already did).
 pub const ATTENTION_F32: &str = r#"
-// 0=T 1=heads 2=head_dim 3=window
+// 0=T 1=heads 2=head_dim 3=window 4=kv_heads (0 = expanded layout)
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> k: array<f32>;
 @group(0) @binding(2) var<storage, read> v: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
-@group(0) @binding(4) var<storage, read> p: array<u32, 4>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 5>;
 // MAX_CONTEXT = 2048 (crate::lm::MAX_CONTEXT); the host rejects longer requests.
 var<workgroup> scores: array<f32, 2048>;
 
@@ -488,6 +488,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let heads = p[1];
     let d = p[2];
     let window = p[3];
+    let kv_heads = p[4];
     let row = wid.x;
     let qpos = row / heads;
     let head = row % heads;
@@ -495,6 +496,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let start = select(0u, qpos + 1u - window, qpos + 1u > window);
     let span = qpos + 1u - start;
     let stride = heads * d;
+    // select() evaluates both arms: avoid a divide by zero when kv_heads = 0.
+    let group = max(heads / max(kv_heads, 1u), 1u);
+    let kv_stride = select(stride, kv_heads * d, kv_heads != 0u);
+    let kv_head = select(head, head / group, kv_heads != 0u);
     let qbase = qpos * stride + head * d;
     let scale = inverseSqrt(f32(d));
 
@@ -502,7 +507,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     loop {
         if (kk >= span) { break; }
         let kpos = start + kk;
-        let kbase = kpos * stride + head * d;
+        let kbase = kpos * kv_stride + kv_head * d;
         var acc = 0.0;
         for (var i = 0u; i < d; i = i + 1u) {
             acc = acc + q[qbase + i] * k[kbase + i];
@@ -521,7 +526,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     if (lane < d) {
         var acc = 0.0;
         for (var j = 0u; j < span; j = j + 1u) {
-            acc = acc + exp(scores[j] - maxs) * v[(start + j) * stride + head * d + lane];
+            acc = acc + exp(scores[j] - maxs) * v[(start + j) * kv_stride + kv_head * d + lane];
         }
         out[qbase + lane] = acc * inv_sum;
     }
@@ -705,7 +710,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 /// (128 dots duplicated - cheaper than a barrier). Cache layout, rope and score
 /// accumulation order match the unfused kernels, so results are bit-identical.
 pub const QKV_ATTEND_F32: &str = r#"
-// 0=q_rows 1=kv_rows 2=head_dim 3=position 4=heads
+// 0=q_rows 1=kv_rows 2=head_dim 3=position 4=heads 5=compact_kv
 //
 // `scores` is one span over the KV cache: it used to be 1024 entries while
 // `len = position + 1` runs to the model's 2048-position context, so every
@@ -717,7 +722,7 @@ pub const QKV_ATTEND_F32: &str = r#"
 @group(0) @binding(3) var<storage, read_write> attended: array<f32>; // [q_rows]
 @group(0) @binding(4) var<storage, read> cos_t: array<f32>;    // [cap, head_dim]
 @group(0) @binding(5) var<storage, read> sin_t: array<f32>;
-@group(0) @binding(6) var<storage, read> p: array<u32, 4>;
+@group(0) @binding(6) var<storage, read> p: array<u32, 6>;
 
 var<workgroup> qs: array<f32, 64>;
 var<workgroup> ks: array<f32, 64>;
@@ -753,10 +758,20 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     }
     workgroupBarrier();
 
-    // Append to the cache at this position (expanded q-head layout, disjoint).
-    let off = p[3] * p[0] + qo;
-    cache_k[off + t] = ks[t];
-    cache_v[off + t] = vv;
+    // Append to the cache at this position. Compact GQA: only the first query
+    // head of each group writes the shared KV head; the expanded layout keeps
+    // one disjoint row per query head. Both hold the identical k/v values.
+    let compact = p[5] != 0u;
+    // AUDIO geometry always has kv_rows > 0; the select guard avoids a
+    // potential divide by zero from the non-compiled-away second arm.
+    let group = max(p[0] / max(p[1], 1u), 1u);
+    let cache_head = select(qo, kvh * hd, compact);
+    let cache_stride = select(p[0], p[1], compact);
+    let off = p[3] * cache_stride + cache_head;
+    if (!compact || head % group == 0u) {
+        cache_k[off + t] = ks[t];
+        cache_v[off + t] = vv;
+    }
     // The rows just written are read back below (key `position` included), so the
     // barrier has to order *storage* accesses, not only workgroup memory.
     workgroupBarrier();
@@ -768,7 +783,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let scale = 1.0 / sqrt(f32(hd));
     for (var j = t; j < len; j = j + 64u) {
         var acc = 0.0;
-        for (var i = 0u; i < hd; i = i + 1u) { acc = acc + qs[i] * cache_k[j * p[0] + qo + i]; }
+        for (var i = 0u; i < hd; i = i + 1u) { acc = acc + qs[i] * cache_k[j * cache_stride + cache_head + i]; }
         scores[j] = acc * scale;
     }
     workgroupBarrier();
@@ -788,10 +803,228 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     if (t < hd) {
         var acc = 0.0;
         for (var j = 0u; j < len; j = j + 1u) {
-            acc = acc + scores[j] * cache_v[j * p[0] + qo + t];
+            acc = acc + scores[j] * cache_v[j * cache_stride + cache_head + t];
         }
         attended[qo + t] = acc * inv_sum;
     }
+}
+"#;
+
+/// Single-dispatch compact-GQA decode attention with a parallel tiled online
+/// softmax. One workgroup per query head; only the first head of each KV group
+/// writes the shared KV row, and the current row is read from `ks`/`vv` so the
+/// dispatch has no cross-workgroup race.
+pub const QKV_ATTEND_COMPACT_F32: &str = r#"
+// 0=q_rows 1=kv_rows 2=head_dim 3=position 4=heads 5=unused
+@group(0) @binding(0) var<storage, read> qkv: array<f32>;
+@group(0) @binding(1) var<storage, read_write> cache_k: array<f32>;
+@group(0) @binding(2) var<storage, read_write> cache_v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> attended: array<f32>;
+@group(0) @binding(4) var<storage, read> cos_t: array<f32>;
+@group(0) @binding(5) var<storage, read> sin_t: array<f32>;
+@group(0) @binding(6) var<storage, read> p: array<u32, 6>;
+
+const TILE: u32 = 64u;
+var<workgroup> qs: array<f32, 64>;
+var<workgroup> ks: array<f32, 64>;
+var<workgroup> red: array<f32, 64>;
+var<workgroup> tile_w: array<f32, 64>;
+
+fn tile_reduce_max(t: u32, value: f32) -> f32 {
+    red[t] = value;
+    workgroupBarrier();
+    var stride = TILE / 2u;
+    loop {
+        if (stride == 0u) { break; }
+        if (t < stride) { red[t] = max(red[t], red[t + stride]); }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    workgroupBarrier();
+    return red[0];
+}
+fn tile_reduce_sum(t: u32, value: f32) -> f32 {
+    red[t] = value;
+    workgroupBarrier();
+    var stride = TILE / 2u;
+    loop {
+        if (stride == 0u) { break; }
+        if (t < stride) { red[t] = red[t] + red[t + stride]; }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    workgroupBarrier();
+    return red[0];
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let hd = p[2];
+    let t = lid.x;
+    let head = wid.x;
+    let group = max(p[0] / max(p[1], 1u), 1u);
+    let kvh = head / group;
+    let kvh_dim = kvh * hd;
+    let kv_base = p[0] + kvh_dim;
+    let v_base = p[0] + p[1] + kvh_dim;
+    let qo = head * hd;
+    let pos = p[3];
+    let len = pos + 1u;
+    let scale = inverseSqrt(f32(hd));
+    let kv_stride = p[1];
+
+    qs[t] = qkv[qo + t];
+    ks[t] = qkv[kv_base + t];
+    let vv_t = qkv[v_base + t];
+    workgroupBarrier();
+    if (t < hd / 2u) {
+        let c = cos_t[pos * hd + t];
+        let sn = sin_t[pos * hd + t];
+        let qa = qs[t]; let qb = qs[t + hd / 2u];
+        qs[t] = qa * c - qb * sn;
+        qs[t + hd / 2u] = qb * c + qa * sn;
+        let ka = ks[t]; let kb = ks[t + hd / 2u];
+        ks[t] = ka * c - kb * sn;
+        ks[t + hd / 2u] = kb * c + ka * sn;
+    }
+    workgroupBarrier();
+    if (head % group == 0u) {
+        cache_k[pos * kv_stride + kvh_dim + t] = ks[t];
+        cache_v[pos * kv_stride + kvh_dim + t] = vv_t;
+    }
+
+    var maxv = -1e30;
+    var l_val = 0.0;
+    var acc_v = 0.0;
+    for (var base = 0u; base < len; base = base + TILE) {
+        let j = base + t;
+        var score = -1e30;
+        if (j < len) {
+            var dot = 0.0;
+            for (var i = 0u; i < hd; i = i + 1u) {
+                let k_val = select(cache_k[j * kv_stride + kvh_dim + i], ks[i], j == pos);
+                dot = dot + qs[i] * k_val;
+            }
+            score = dot * scale;
+        }
+        let tile_max = tile_reduce_max(t, score);
+        let new_max = max(maxv, tile_max);
+        let rescale = select(0.0, exp(maxv - new_max), base > 0u);
+        let w_t = select(0.0, exp(score - new_max), j < len);
+        tile_w[t] = w_t;
+        let tile_sum = tile_reduce_sum(t, w_t);
+        l_val = l_val * rescale + tile_sum;
+        acc_v = acc_v * rescale;
+        workgroupBarrier();
+        let count = min(TILE, len - base);
+        for (var u = 0u; u < count; u = u + 1u) {
+            let v_val = select(cache_v[(base + u) * kv_stride + kvh_dim + t], vv_t, base + u == pos);
+            acc_v = acc_v + tile_w[u] * v_val;
+        }
+        maxv = new_max;
+        workgroupBarrier();
+    }
+    attended[qo + t] = acc_v / l_val;
+}
+"#;
+
+pub const QKV_ATTEND_COMPACT_SG_F32: &str = r#"
+// 0=q_rows 1=kv_rows 2=head_dim 3=position 4=heads 5=unused
+@group(0) @binding(0) var<storage, read> qkv: array<f32>;
+@group(0) @binding(1) var<storage, read_write> cache_k: array<f32>;
+@group(0) @binding(2) var<storage, read_write> cache_v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> attended: array<f32>;
+@group(0) @binding(4) var<storage, read> cos_t: array<f32>;
+@group(0) @binding(5) var<storage, read> sin_t: array<f32>;
+@group(0) @binding(6) var<storage, read> p: array<u32, 6>;
+
+const TILE: u32 = 64u;
+var<workgroup> qs: array<f32, 64>;
+var<workgroup> ks: array<f32, 64>;
+var<workgroup> sg_max: array<f32, 16>;
+var<workgroup> sg_sum: array<f32, 16>;
+var<workgroup> tile_w: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_size) sg: u32, @builtin(subgroup_invocation_id) sl: u32) {
+    let hd = p[2];
+    let t = lid.x;
+    let head = wid.x;
+    let group = max(p[0] / max(p[1], 1u), 1u);
+    let kvh = head / group;
+    let kvh_dim = kvh * hd;
+    let kv_base = p[0] + kvh_dim;
+    let v_base = p[0] + p[1] + kvh_dim;
+    let qo = head * hd;
+    let pos = p[3];
+    let len = pos + 1u;
+    let scale = inverseSqrt(f32(hd));
+    let kv_stride = p[1];
+    let sid = t / sg;
+
+    qs[t] = qkv[qo + t];
+    ks[t] = qkv[kv_base + t];
+    workgroupBarrier();
+    if (t < hd / 2u) {
+        let c = cos_t[pos * hd + t];
+        let sn = sin_t[pos * hd + t];
+        let qa = qs[t]; let qb = qs[t + hd / 2u];
+        qs[t] = qa * c - qb * sn;
+        qs[t + hd / 2u] = qb * c + qa * sn;
+        let ka = ks[t]; let kb = ks[t + hd / 2u];
+        ks[t] = ka * c - kb * sn;
+        ks[t + hd / 2u] = kb * c + ka * sn;
+    }
+    workgroupBarrier();
+    let vv_t = qkv[v_base + t];
+
+    if (head % group == 0u) {
+        cache_k[pos * kv_stride + kvh_dim + t] = ks[t];
+        cache_v[pos * kv_stride + kvh_dim + t] = vv_t;
+    }
+
+    var m_prev = -1e30;
+    var l_val = 0.0;
+    var acc_v = 0.0;
+    for (var base = 0u; base < len; base = base + TILE) {
+        let j = base + t;
+        var score = -1e30;
+        if (j < len) {
+            var dot = 0.0;
+            for (var i = 0u; i < hd; i = i + 1u) {
+                let k_val = select(cache_k[j * kv_stride + kvh_dim + i], ks[i], j == pos);
+                dot = dot + qs[i] * k_val;
+            }
+            score = dot * scale;
+        }
+        let sg_mx = subgroupMax(score);
+        if (sl == 0u && sid < 16u) { sg_max[sid] = sg_mx; }
+        workgroupBarrier();
+        var tile_max = -1e30;
+        let ns = (63u + sg) / sg;
+        for (var k = 0u; k < ns; k = k + 1u) { tile_max = max(tile_max, sg_max[k]); }
+        let new_max = max(m_prev, tile_max);
+        let rescale = select(0.0, exp(m_prev - new_max), base > 0u);
+        let w_t = select(0.0, exp(score - new_max), j < len);
+        tile_w[t] = w_t;
+        let sg_sm = subgroupAdd(w_t);
+        if (sl == 0u && sid < 16u) { sg_sum[sid] = sg_sm; }
+        workgroupBarrier();
+        var tile_sum = 0.0;
+        for (var k = 0u; k < ns; k = k + 1u) { tile_sum = tile_sum + sg_sum[k]; }
+        l_val = l_val * rescale + tile_sum;
+        acc_v = acc_v * rescale;
+        workgroupBarrier();
+        let count = min(TILE, len - base);
+        for (var u = 0u; u < count; u = u + 1u) {
+            let v_val = select(cache_v[(base + u) * kv_stride + kvh_dim + t], vv_t, base + u == pos);
+            acc_v = acc_v + tile_w[u] * v_val;
+        }
+        m_prev = new_max;
+        workgroupBarrier();
+    }
+    attended[qo + t] = acc_v / l_val;
 }
 "#;
 
@@ -1496,6 +1729,303 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 /// Output rows `[0, inter)` are the gate projection, `[inter, 2*inter)` the up
 /// projection; the norm is recomputed per workgroup (512 loads) instead of
 /// paying a barrier round-trip between two kernels.
+/// Warp32 row GEMV: one subgroup of 32 lanes owns one output row. Reduction is
+/// a single `subgroupAdd`; there are no barriers inside the row loop. Selected
+/// only on Warp32 adapters; portable `GEMV_F32` remains the fallback.
+pub const GEMV_F32_SG: &str = r#"
+// 0=m 1=n 2=k 3=has_bias
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 4>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    let row = wid.x * 8u + warp;
+    let valid = row < p[1];
+    let base = select(0u, row * p[2], valid);
+    var acc = 0.0;
+    var i = lane;
+    loop {
+        if (i >= p[2]) { break; }
+        acc = acc + x[i] * w[base + i];
+        i = i + 32u;
+    }
+    let sum = subgroupAdd(acc);
+    if (sl == 0u && valid) {
+        var value = sum;
+        if (p[3] == 1u) { value = value + b[row]; }
+        y[row] = value;
+    }
+}
+"#;
+
+/// Warp32 vec4 GEMV: same row assignment as `GEMV_F32_SG`, with 16-byte
+/// coalesced x/w loads and four independent accumulators per lane.
+pub const GEMV_VEC4_F32_SG: &str = r#"
+// 0=m 1=n 2=k 3=has_bias
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> w: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 4>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    let row = wid.x * 8u + warp;
+    let valid = row < p[1];
+    let groups = p[2] / 4u;
+    let base = select(0u, row * groups, valid);
+    var a0 = 0.0;
+    var a1 = 0.0;
+    var a2 = 0.0;
+    var a3 = 0.0;
+    var g = lane;
+    loop {
+        if (g >= groups) { break; }
+        let wv = w[base + g];
+        let xv = x[g];
+        a0 = a0 + xv.x * wv.x;
+        a1 = a1 + xv.y * wv.y;
+        a2 = a2 + xv.z * wv.z;
+        a3 = a3 + xv.w * wv.w;
+        g = g + 32u;
+    }
+    var value = subgroupAdd((a0 + a1) + (a2 + a3));
+    if (sl == 0u && valid) {
+        if (p[3] == 1u) { value = value + b[row]; }
+        y[row] = value;
+    }
+}
+"#;
+
+/// Warp32 vectorized GEMV + residual (`k % 4 == 0`).
+pub const GEMV_ADD_F32_SG: &str = r#"
+// 0=n 1=k
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> w: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> res: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    let row = wid.x * 8u + warp;
+    let groups = p[1] / 4u;
+    let base = select(0u, row * groups, row < p[0]);
+    var a0 = 0.0;
+    var a1 = 0.0;
+    var a2 = 0.0;
+    var a3 = 0.0;
+    var g = lane;
+    loop {
+        if (g >= groups) { break; }
+        let wv = w[base + g];
+        let xv = x[g];
+        a0 = a0 + xv.x * wv.x;
+        a1 = a1 + xv.y * wv.y;
+        a2 = a2 + xv.z * wv.z;
+        a3 = a3 + xv.w * wv.w;
+        g = g + 32u;
+    }
+    let sum = subgroupAdd((a0 + a1) + (a2 + a3));
+    if (sl == 0u && row < p[0]) { y[row] = sum + res[row]; }
+}
+"#;
+
+/// Warp32 fused RMSNorm + GEMV. The norm square sum uses eight subgroup
+/// partials instead of a 256-step thread-0 serial loop.
+pub const NORM_GEMV_F32_SG: &str = r#"
+// 0=n 1=k 2=eps_bits
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> norm_w: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 3>;
+var<workgroup> normed: array<vec4<f32>, 128>;
+var<workgroup> nred: array<f32, 8>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let k = p[1];
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    var sq = 0.0;
+    var c = lid.x;
+    loop {
+        if (c >= k) { break; }
+        sq = sq + x[c] * x[c];
+        c = c + 256u;
+    }
+    let sqs = subgroupAdd(sq);
+    if (sl == 0u) { nred[warp] = sqs; }
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        var total = 0.0;
+        for (var j = 0u; j < 8u; j = j + 1u) { total = total + nred[j]; }
+        nred[0] = inverseSqrt(total / f32(k) + bitcast<f32>(p[2]));
+    }
+    workgroupBarrier();
+    let inv = nred[0];
+    let quads = k / 4u;
+    for (var q = lid.x; q < quads; q = q + 256u) {
+        let i = q * 4u;
+        normed[q] = vec4<f32>(x[i] * inv * norm_w[i], x[i + 1u] * inv * norm_w[i + 1u],
+                              x[i + 2u] * inv * norm_w[i + 2u], x[i + 3u] * inv * norm_w[i + 3u]);
+    }
+    workgroupBarrier();
+    let groups = k / 4u;
+    for (var r = 0u; r < 4u; r = r + 1u) {
+        let row = wid.x * 32u + warp + 8u * r;
+        let valid = row < p[0];
+        let base = select(0u, row * groups, valid);
+        var a0 = 0.0;
+        var a1 = 0.0;
+        var a2 = 0.0;
+        var a3 = 0.0;
+        var g = lane;
+        loop {
+            if (g >= groups) { break; }
+            let wv = w[base + g];
+            let nv = normed[g];
+            a0 = a0 + wv.x * nv.x;
+            a1 = a1 + wv.y * nv.y;
+            a2 = a2 + wv.z * nv.z;
+            a3 = a3 + wv.w * nv.w;
+            g = g + 32u;
+        }
+        let sum = subgroupAdd((a0 + a1) + (a2 + a3));
+        if (sl == 0u && valid) { y[row] = sum; }
+    }
+}
+"#;
+
+/// Warp32 fused RMSNorm + gate/up projection.
+pub const NORM_GATEUP_F32_SG: &str = r#"
+// 0=inter 1=hidden 2=eps_bits
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> norm_w: array<f32>;
+@group(0) @binding(2) var<storage, read> gate_w: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> up_w: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+@group(0) @binding(5) var<storage, read> p: array<u32, 3>;
+var<workgroup> normed: array<vec4<f32>, 128>;
+var<workgroup> nred: array<f32, 8>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let hidden = p[1];
+    let inter = p[0];
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    var sq = 0.0;
+    var c = lid.x;
+    loop {
+        if (c >= hidden) { break; }
+        sq = sq + x[c] * x[c];
+        c = c + 256u;
+    }
+    let sqs = subgroupAdd(sq);
+    if (sl == 0u) { nred[warp] = sqs; }
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        var total = 0.0;
+        for (var j = 0u; j < 8u; j = j + 1u) { total = total + nred[j]; }
+        nred[0] = 1.0 / sqrt(total / f32(hidden) + bitcast<f32>(p[2]));
+    }
+    workgroupBarrier();
+    let inv = nred[0];
+    let quads = hidden / 4u;
+    for (var q = lid.x; q < quads; q = q + 256u) {
+        let i = q * 4u;
+        normed[q] = vec4<f32>(x[i] * inv * norm_w[i], x[i + 1u] * inv * norm_w[i + 1u],
+                              x[i + 2u] * inv * norm_w[i + 2u], x[i + 3u] * inv * norm_w[i + 3u]);
+    }
+    workgroupBarrier();
+    let groups = hidden / 4u;
+    for (var r = 0u; r < 4u; r = r + 1u) {
+        let row = wid.x * 32u + warp + 8u * r;
+        let valid = row < 2u * inter;
+        let base = select(0u, (row % inter) * groups, valid);
+        let use_gate = row < inter;
+        var a0 = 0.0;
+        var a1 = 0.0;
+        var a2 = 0.0;
+        var a3 = 0.0;
+        var g = lane;
+        loop {
+            if (g >= groups) { break; }
+            let wv = select(up_w[base + g], gate_w[base + g], use_gate);
+            let nv = normed[g];
+            a0 = a0 + wv.x * nv.x;
+            a1 = a1 + wv.y * nv.y;
+            a2 = a2 + wv.z * nv.z;
+            a3 = a3 + wv.w * nv.w;
+            g = g + 32u;
+        }
+        let sum = subgroupAdd((a0 + a1) + (a2 + a3));
+        if (sl == 0u && valid) { y[row] = sum; }
+    }
+}
+"#;
+
+/// Warp32 silu-mul -> down projection -> residual, with 16-byte `gate_up`
+/// loads and no barriers in the row loop.
+pub const SILU_DOWN_F32_SG: &str = r#"
+// 0=inter 1=hidden
+@group(0) @binding(0) var<storage, read> gate_up: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> down_w: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> x1: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    let row = wid.x * 8u + warp;
+    let valid = row < p[1];
+    let inter = p[0];
+    let groups = inter / 4u;
+    let base = select(0u, row * groups, valid);
+    var a0 = 0.0;
+    var a1 = 0.0;
+    var a2 = 0.0;
+    var a3 = 0.0;
+    var g = lane;
+    loop {
+        if (g >= groups) { break; }
+        let gv = gate_up[g];
+        let uv = gate_up[inter / 4u + g];
+        let s0 = gv.x / (1.0 + exp(-gv.x)) * uv.x;
+        let s1 = gv.y / (1.0 + exp(-gv.y)) * uv.y;
+        let s2 = gv.z / (1.0 + exp(-gv.z)) * uv.z;
+        let s3 = gv.w / (1.0 + exp(-gv.w)) * uv.w;
+        let wv = down_w[base + g];
+        a0 = a0 + wv.x * s0;
+        a1 = a1 + wv.y * s1;
+        a2 = a2 + wv.z * s2;
+        a3 = a3 + wv.w * s3;
+        g = g + 32u;
+    }
+    let sum = subgroupAdd((a0 + a1) + (a2 + a3));
+    if (sl == 0u && valid) { out[row] = sum + x1[row]; }
+}
+"#;
+
 pub const NORM_GATEUP_F32: &str = r#"
 // 0=inter 1=hidden 2=eps_bits
 @group(0) @binding(0) var<storage, read> x: array<f32>;             // [hidden]
@@ -1671,7 +2201,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 /// gate/up rows (2048 ops, trivial) so the activation never hits memory.
 pub const SILU_DOWN_F32: &str = r#"
 // 0=inter 1=hidden
-@group(0) @binding(0) var<storage, read> gate_up: array<f32>;       // [2*inter]
+@group(0) @binding(0) var<storage, read> gate_up: array<vec4<f32>>;  // [2*inter/4]
 @group(0) @binding(1) var<storage, read> down_w: array<vec4<f32>>;  // [hidden * inter/4]
 @group(0) @binding(2) var<storage, read> x1: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
@@ -1693,15 +2223,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         var a2 = 0.0;
         var a3 = 0.0;
         for (var g = lane; g < groups; g = g + 32u) {
-            let i = g * 4u;
-            let g0 = gate_up[i];
-            let g1 = gate_up[i + 1u];
-            let g2 = gate_up[i + 2u];
-            let g3 = gate_up[i + 3u];
-            let s0 = g0 / (1.0 + exp(-g0)) * gate_up[inter + i];
-            let s1 = g1 / (1.0 + exp(-g1)) * gate_up[inter + i + 1u];
-            let s2 = g2 / (1.0 + exp(-g2)) * gate_up[inter + i + 2u];
-            let s3 = g3 / (1.0 + exp(-g3)) * gate_up[inter + i + 3u];
+            let gv = gate_up[g];
+            let uv = gate_up[inter / 4u + g];
+            let s0 = gv.x / (1.0 + exp(-gv.x)) * uv.x;
+            let s1 = gv.y / (1.0 + exp(-gv.y)) * uv.y;
+            let s2 = gv.z / (1.0 + exp(-gv.z)) * uv.z;
+            let s3 = gv.w / (1.0 + exp(-gv.w)) * uv.w;
             let wv = down_w[base + g];
             a0 = a0 + wv.x * s0;
             a1 = a1 + wv.y * s1;
@@ -1736,6 +2263,49 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 // bit-identical to the f32 path while reading half the weight bytes.
 
 /// GEMV with bf16 weights, params {m, n, k, has_bias}.
+/// Warp32 BF16-weight GEMV with 16-byte `vec4<u32>` loads.
+pub const GEMV_BF16_SG: &str = r#"
+// 0=m 1=n 2=k 3=has_bias
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> w: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 4>;
+fn lo(word: u32) -> f32 { return bitcast<f32>((word & 0xFFFFu) << 16u); }
+fn hi(word: u32) -> f32 { return bitcast<f32>(word & 0xFFFF0000u); }
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    let row = wid.x * 8u + warp;
+    let valid = row < p[1];
+    let groups = p[2] / 8u;
+    let base = select(0u, row * groups, valid);
+    var a0 = 0.0;
+    var a1 = 0.0;
+    var a2 = 0.0;
+    var a3 = 0.0;
+    var g = lane;
+    loop {
+        if (g >= groups) { break; }
+        let wv = w[base + g];
+        let xa = x[g * 2u];
+        let xb = x[g * 2u + 1u];
+        a0 = a0 + lo(wv.x) * xa.x + hi(wv.x) * xa.y;
+        a1 = a1 + lo(wv.y) * xa.z + hi(wv.y) * xa.w;
+        a2 = a2 + lo(wv.z) * xb.x + hi(wv.z) * xb.y;
+        a3 = a3 + lo(wv.w) * xb.z + hi(wv.w) * xb.w;
+        g = g + 32u;
+    }
+    var value = subgroupAdd((a0 + a1) + (a2 + a3));
+    if (sl == 0u && valid) {
+        if (p[3] == 1u) { value = value + b[row]; }
+        y[row] = value;
+    }
+}
+"#;
+
 pub const GEMV_BF16_F32: &str = r#"
 // 0=m 1=n 2=k 3=has_bias
 //
@@ -1874,6 +2444,114 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 "#;
 
 /// GEMV + residual with bf16 weights, params {n, k}.
+/// Warp32 BF16 GEMV + residual.
+pub const GEMV_ADD_BF16_SG: &str = r#"
+// 0=n 1=k
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> w: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> res: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 2>;
+fn lo(word: u32) -> f32 { return bitcast<f32>((word & 0xFFFFu) << 16u); }
+fn hi(word: u32) -> f32 { return bitcast<f32>(word & 0xFFFF0000u); }
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    let row = wid.x * 8u + warp;
+    let valid = row < p[0];
+    let groups = p[1] / 8u;
+    let base = select(0u, row * groups, valid);
+    var a0 = 0.0;
+    var a1 = 0.0;
+    var a2 = 0.0;
+    var a3 = 0.0;
+    var g = lane;
+    loop {
+        if (g >= groups) { break; }
+        let wv = w[base + g];
+        let xa = x[g * 2u];
+        let xb = x[g * 2u + 1u];
+        a0 = a0 + lo(wv.x) * xa.x + hi(wv.x) * xa.y;
+        a1 = a1 + lo(wv.y) * xa.z + hi(wv.y) * xa.w;
+        a2 = a2 + lo(wv.z) * xb.x + hi(wv.z) * xb.y;
+        a3 = a3 + lo(wv.w) * xb.z + hi(wv.w) * xb.w;
+        g = g + 32u;
+    }
+    let sum = subgroupAdd((a0 + a1) + (a2 + a3));
+    if (sl == 0u && valid) { y[row] = sum + res[row]; }
+}
+"#;
+/// Warp32 fused RMSNorm + BF16-weight GEMV.
+pub const NORM_GEMV_BF16_SG: &str = r#"
+// 0=n 1=k 2=eps_bits
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> norm_w: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 3>;
+var<workgroup> normed: array<vec4<f32>, 128>;
+var<workgroup> nred: array<f32, 8>;
+fn lo(word: u32) -> f32 { return bitcast<f32>((word & 0xFFFFu) << 16u); }
+fn hi(word: u32) -> f32 { return bitcast<f32>(word & 0xFFFF0000u); }
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let k = p[1];
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    var sq = 0.0;
+    var c = lid.x;
+    loop {
+        if (c >= k) { break; }
+        sq = sq + x[c] * x[c];
+        c = c + 256u;
+    }
+    let sqs = subgroupAdd(sq);
+    if (sl == 0u) { nred[warp] = sqs; }
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        var total = 0.0;
+        for (var j = 0u; j < 8u; j = j + 1u) { total = total + nred[j]; }
+        nred[0] = inverseSqrt(total / f32(k) + bitcast<f32>(p[2]));
+    }
+    workgroupBarrier();
+    let inv = nred[0];
+    let quads = k / 4u;
+    for (var q = lid.x; q < quads; q = q + 256u) {
+        let i = q * 4u;
+        normed[q] = vec4<f32>(x[i] * inv * norm_w[i], x[i + 1u] * inv * norm_w[i + 1u],
+                              x[i + 2u] * inv * norm_w[i + 2u], x[i + 3u] * inv * norm_w[i + 3u]);
+    }
+    workgroupBarrier();
+    let groups = k / 8u;
+    for (var r = 0u; r < 4u; r = r + 1u) {
+        let row = wid.x * 32u + warp + 8u * r;
+        let valid = row < p[0];
+        let base = select(0u, row * groups, valid);
+        var a0 = 0.0;
+        var a1 = 0.0;
+        var a2 = 0.0;
+        var a3 = 0.0;
+        var g = lane;
+        loop {
+            if (g >= groups) { break; }
+            let wv = w[base + g];
+            let n0 = normed[g * 2u];
+            let n1 = normed[g * 2u + 1u];
+            a0 = a0 + lo(wv.x) * n0.x + hi(wv.x) * n0.y;
+            a1 = a1 + lo(wv.y) * n0.z + hi(wv.y) * n0.w;
+            a2 = a2 + lo(wv.z) * n1.x + hi(wv.z) * n1.y;
+            a3 = a3 + lo(wv.w) * n1.z + hi(wv.w) * n1.w;
+            g = g + 32u;
+        }
+        let sum = subgroupAdd((a0 + a1) + (a2 + a3));
+        if (sl == 0u && valid) { y[row] = sum; }
+    }
+}
+"#;
+
 pub const GEMV_ADD_BF16_F32: &str = r#"
 // 0=n 1=k
 @group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;   // [k/4]
@@ -1921,6 +2599,78 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 "#;
 
 /// Fused RMSNorm -> gate+up with bf16 weights, params {inter, hidden, eps_bits}.
+/// Warp32 fused RMSNorm + BF16 gate/up projection.
+pub const NORM_GATEUP_BF16_SG: &str = r#"
+// 0=inter 1=hidden 2=eps_bits
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> norm_w: array<f32>;
+@group(0) @binding(2) var<storage, read> gate_w: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> up_w: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+@group(0) @binding(5) var<storage, read> p: array<u32, 3>;
+var<workgroup> normed: array<vec4<f32>, 128>;
+var<workgroup> nred: array<f32, 8>;
+fn lo(word: u32) -> f32 { return bitcast<f32>((word & 0xFFFFu) << 16u); }
+fn hi(word: u32) -> f32 { return bitcast<f32>(word & 0xFFFF0000u); }
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let hidden = p[1];
+    let inter = p[0];
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    var sq = 0.0;
+    var c = lid.x;
+    loop {
+        if (c >= hidden) { break; }
+        sq = sq + x[c] * x[c];
+        c = c + 256u;
+    }
+    let sqs = subgroupAdd(sq);
+    if (sl == 0u) { nred[warp] = sqs; }
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        var total = 0.0;
+        for (var j = 0u; j < 8u; j = j + 1u) { total = total + nred[j]; }
+        nred[0] = 1.0 / sqrt(total / f32(hidden) + bitcast<f32>(p[2]));
+    }
+    workgroupBarrier();
+    let inv = nred[0];
+    let quads = hidden / 4u;
+    for (var q = lid.x; q < quads; q = q + 256u) {
+        let i = q * 4u;
+        normed[q] = vec4<f32>(x[i] * inv * norm_w[i], x[i + 1u] * inv * norm_w[i + 1u],
+                              x[i + 2u] * inv * norm_w[i + 2u], x[i + 3u] * inv * norm_w[i + 3u]);
+    }
+    workgroupBarrier();
+    let groups = hidden / 8u;
+    for (var r = 0u; r < 4u; r = r + 1u) {
+        let row = wid.x * 32u + warp + 8u * r;
+        let valid = row < 2u * inter;
+        let base = select(0u, (row % inter) * groups, valid);
+        let use_gate = row < inter;
+        var a0 = 0.0;
+        var a1 = 0.0;
+        var a2 = 0.0;
+        var a3 = 0.0;
+        var g = lane;
+        loop {
+            if (g >= groups) { break; }
+            let wv = select(up_w[base + g], gate_w[base + g], use_gate);
+            let n0 = normed[g * 2u];
+            let n1 = normed[g * 2u + 1u];
+            a0 = a0 + lo(wv.x) * n0.x + hi(wv.x) * n0.y;
+            a1 = a1 + lo(wv.y) * n0.z + hi(wv.y) * n0.w;
+            a2 = a2 + lo(wv.z) * n1.x + hi(wv.z) * n1.y;
+            a3 = a3 + lo(wv.w) * n1.z + hi(wv.w) * n1.w;
+            g = g + 32u;
+        }
+        let sum = subgroupAdd((a0 + a1) + (a2 + a3));
+        if (sl == 0u && valid) { y[row] = sum; }
+    }
+}
+"#;
+
 pub const NORM_GATEUP_BF16_F32: &str = r#"
 // 0=inter 1=hidden 2=eps_bits
 @group(0) @binding(0) var<storage, read> x: array<f32>;
@@ -2005,9 +2755,61 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 "#;
 
 /// Fused silu-mul -> down -> residual with bf16 weights, params {inter, hidden}.
+/// Warp32 BF16 silu-mul -> down -> residual with 16-byte activations.
+pub const SILU_DOWN_BF16_SG: &str = r#"
+// 0=inter 1=hidden
+@group(0) @binding(0) var<storage, read> gate_up: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> down_w: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> x1: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 2>;
+fn lo(word: u32) -> f32 { return bitcast<f32>((word & 0xFFFFu) << 16u); }
+fn hi(word: u32) -> f32 { return bitcast<f32>(word & 0xFFFF0000u); }
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_invocation_id) sl: u32) {
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    let row = wid.x * 8u + warp;
+    let valid = row < p[1];
+    let inter = p[0];
+    let groups = inter / 8u;
+    let base = select(0u, row * groups, valid);
+    var a0 = 0.0;
+    var a1 = 0.0;
+    var a2 = 0.0;
+    var a3 = 0.0;
+    var g = lane;
+    loop {
+        if (g >= groups) { break; }
+        let i = g * 8u;
+        let wv = down_w[base + g];
+        let gv0 = gate_up[i / 4u];
+        let gv1 = gate_up[i / 4u + 1u];
+        let uv0 = gate_up[inter / 4u + i / 4u];
+        let uv1 = gate_up[inter / 4u + i / 4u + 1u];
+        let s0 = gv0.x / (1.0 + exp(-gv0.x)) * uv0.x;
+        let s1 = gv0.y / (1.0 + exp(-gv0.y)) * uv0.y;
+        let s2 = gv0.z / (1.0 + exp(-gv0.z)) * uv0.z;
+        let s3 = gv0.w / (1.0 + exp(-gv0.w)) * uv0.w;
+        let s4 = gv1.x / (1.0 + exp(-gv1.x)) * uv1.x;
+        let s5 = gv1.y / (1.0 + exp(-gv1.y)) * uv1.y;
+        let s6 = gv1.z / (1.0 + exp(-gv1.z)) * uv1.z;
+        let s7 = gv1.w / (1.0 + exp(-gv1.w)) * uv1.w;
+        a0 = a0 + lo(wv.x) * s0 + hi(wv.x) * s1;
+        a1 = a1 + lo(wv.y) * s2 + hi(wv.y) * s3;
+        a2 = a2 + lo(wv.z) * s4 + hi(wv.z) * s5;
+        a3 = a3 + lo(wv.w) * s6 + hi(wv.w) * s7;
+        g = g + 32u;
+    }
+    let sum = subgroupAdd((a0 + a1) + (a2 + a3));
+    if (sl == 0u && valid) { out[row] = sum + x1[row]; }
+}
+"#;
+
 pub const SILU_DOWN_BF16_F32: &str = r#"
 // 0=inter 1=hidden
-@group(0) @binding(0) var<storage, read> gate_up: array<f32>;
+@group(0) @binding(0) var<storage, read> gate_up: array<vec4<f32>>;  // [2*inter/4]
 @group(0) @binding(1) var<storage, read> down_w: array<vec4<u32>>;   // [hidden * inter/8]
 @group(0) @binding(2) var<storage, read> x1: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
@@ -2034,30 +2836,18 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         for (var g = lane; g < groups; g = g + 32u) {
             let i = g * 8u;
             let wv = down_w[base + g];
-            let g0 = gate_up[i];
-            let g1 = gate_up[i + 1u];
-            let g2 = gate_up[i + 2u];
-            let g3 = gate_up[i + 3u];
-            let g4 = gate_up[i + 4u];
-            let g5 = gate_up[i + 5u];
-            let g6 = gate_up[i + 6u];
-            let g7 = gate_up[i + 7u];
-            let u0 = gate_up[inter + i];
-            let u1 = gate_up[inter + i + 1u];
-            let u2 = gate_up[inter + i + 2u];
-            let u3 = gate_up[inter + i + 3u];
-            let u4 = gate_up[inter + i + 4u];
-            let u5 = gate_up[inter + i + 5u];
-            let u6 = gate_up[inter + i + 6u];
-            let u7 = gate_up[inter + i + 7u];
-            let s0 = g0 / (1.0 + exp(-g0)) * u0;
-            let s1 = g1 / (1.0 + exp(-g1)) * u1;
-            let s2 = g2 / (1.0 + exp(-g2)) * u2;
-            let s3 = g3 / (1.0 + exp(-g3)) * u3;
-            let s4 = g4 / (1.0 + exp(-g4)) * u4;
-            let s5 = g5 / (1.0 + exp(-g5)) * u5;
-            let s6 = g6 / (1.0 + exp(-g6)) * u6;
-            let s7 = g7 / (1.0 + exp(-g7)) * u7;
+            let gv0 = gate_up[i / 4u];
+            let gv1 = gate_up[i / 4u + 1u];
+            let uv0 = gate_up[inter / 4u + i / 4u];
+            let uv1 = gate_up[inter / 4u + i / 4u + 1u];
+            let s0 = gv0.x / (1.0 + exp(-gv0.x)) * uv0.x;
+            let s1 = gv0.y / (1.0 + exp(-gv0.y)) * uv0.y;
+            let s2 = gv0.z / (1.0 + exp(-gv0.z)) * uv0.z;
+            let s3 = gv0.w / (1.0 + exp(-gv0.w)) * uv0.w;
+            let s4 = gv1.x / (1.0 + exp(-gv1.x)) * uv1.x;
+            let s5 = gv1.y / (1.0 + exp(-gv1.y)) * uv1.y;
+            let s6 = gv1.z / (1.0 + exp(-gv1.z)) * uv1.z;
+            let s7 = gv1.w / (1.0 + exp(-gv1.w)) * uv1.w;
             a0 = a0 + lo(wv.x) * s0 + hi(wv.x) * s1;
             a1 = a1 + lo(wv.y) * s2 + hi(wv.y) * s3;
             a2 = a2 + lo(wv.z) * s4 + hi(wv.z) * s5;
@@ -2174,6 +2964,59 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// Single-query attention over a compact GQA cache `[T, kv_heads*D]`.
+/// Identical score/sum order to `ATTENTION_DECODE_F32`; only the kv indexing
+/// changes: stride `kv_heads*d`, kv head `head / (heads/kv_heads)`.
+pub const ATTENTION_DECODE_COMPACT_F32: &str = r#"
+// 0=len 1=heads 2=head_dim 3=kv_heads
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 4>;
+var<workgroup> scores: array<f32, 2048>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let heads = p[1];
+    let d = p[2];
+    let len = p[0];
+    let head = wid.x;
+    let lane = lid.x;
+    let stride = p[3] * d;
+    let kv_off = (head / (heads / p[3])) * d;
+    let qbase = head * d;
+    let scale = inverseSqrt(f32(d));
+
+    var kk = lane;
+    loop {
+        if (kk >= len) { break; }
+        let kbase = kk * stride + kv_off;
+        var acc = 0.0;
+        for (var i = 0u; i < d; i = i + 1u) {
+            acc = acc + q[qbase + i] * k[kbase + i];
+        }
+        scores[kk] = acc * scale;
+        kk = kk + 64u;
+    }
+    workgroupBarrier();
+
+    var maxs = -1e30;
+    for (var i = 0u; i < len; i = i + 1u) { maxs = max(maxs, scores[i]); }
+    var sum = 0.0;
+    for (var i = 0u; i < len; i = i + 1u) { sum = sum + exp(scores[i] - maxs); }
+    let inv_sum = 1.0 / sum;
+
+    if (lane < d) {
+        var acc = 0.0;
+        for (var j = 0u; j < len; j = j + 1u) {
+            acc = acc + exp(scores[j] - maxs) * v[j * stride + kv_off + lane];
+        }
+        out[qbase + lane] = acc * inv_sum;
+    }
+}
+"#;
+
 /// Repeat KV heads for grouped-query attention: `[T, kv*D] -> [T, heads*D]`.
 pub const REPEAT_KV_F32: &str = r#"
 // 0=T 1=kv_heads 2=heads 3=head_dim
@@ -2220,6 +3063,52 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 /// The 16x16 tiled kernel computes sixteen rows per tile and the LM's decode step
 /// only ever needs one, so it did 16x the arithmetic in the hot loop. A warp per
 /// row removes the waste: 512 rows become 64 workgroups of 8 warps.
+/// Vectorized F32 GEMV for `k % 4 == 0`: 16-byte coalesced x/w loads and four
+/// independent accumulator chains. `GEMV_F32` stays the fallback for odd `k`.
+pub const GEMV_VEC4_F32: &str = r#"
+// 0=m 1=n 2=k 3=has_bias
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> w: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> p: array<u32, 4>;
+var<workgroup> red: array<array<f32, 32>, 8>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let warp = lid.x / 32u;
+    let lane = lid.x % 32u;
+    let row = wid.x * 8u + warp;
+    let groups = p[2] / 4u;
+    var a0 = 0.0;
+    var a1 = 0.0;
+    var a2 = 0.0;
+    var a3 = 0.0;
+    if (row < p[1]) {
+        let base = row * groups;
+        var g = lane;
+        loop {
+            if (g >= groups) { break; }
+            let wv = w[base + g];
+            let xv = x[g];
+            a0 = a0 + xv.x * wv.x;
+            a1 = a1 + xv.y * wv.y;
+            a2 = a2 + xv.z * wv.z;
+            a3 = a3 + xv.w * wv.w;
+            g = g + 32u;
+        }
+    }
+    red[warp][lane] = (a0 + a1) + (a2 + a3);
+    workgroupBarrier();
+    if (lane == 0u && row < p[1]) {
+        var sum = 0.0;
+        for (var j = 0u; j < 32u; j = j + 1u) { sum = sum + red[warp][j]; }
+        if (p[3] == 1u) { sum = sum + b[row]; }
+        y[row] = sum;
+    }
+}
+"#;
+
 pub const GEMV_F32: &str = r#"
 // Shared with LINEAR_F32: 0=m 1=n 2=k 3=has_bias
 @group(0) @binding(0) var<storage, read> x: array<f32>;
@@ -2255,6 +3144,60 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     }
 }
 "#;
+
+/// BF16-weight GEMV that widens each bf16 to f32 and accumulates in exactly the
+/// same scalar order as `GEMV_F32` (lane, lane+32, ...). The existing packed
+/// BF16 GEMV uses four accumulators per lane; that is faster but can move a
+/// greedy argmax. This variant is for the LM heads/projection, where the numeric
+
+/// Subgroup variant of RMS_NORM_F32. The final combine is serial over subgroup
+/// partials in subgroup-id order; correctness does not assume width 32.
+pub const RMS_NORM_F32_SUBGROUP: &str = r#"
+// 0=rows 1=cols 2=eps(bits) 3=0
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<storage, read> p: array<u32, 4>;
+var<workgroup> subred: array<f32, 16>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_size) sg: u32, @builtin(subgroup_invocation_id) sl: u32) {
+    let cols = p[1];
+    let lane = lid.x;
+    let base = wid.x * cols;
+    var acc = 0.0;
+    var c = lane;
+    loop {
+        if (c >= cols) { break; }
+        let v = x[base + c];
+        acc = acc + v * v;
+        c = c + 64u;
+    }
+    let reduced = subgroupAdd(acc);
+    if (sl == 0u) {
+        let sid = lane / sg;
+        if (sid < 16u) { subred[sid] = reduced; }
+    }
+    workgroupBarrier();
+    if (lane == 0u) {
+        var total = 0.0;
+        let ns = (63u + sg) / sg;
+        for (var i = 0u; i < ns; i = i + 1u) { total = total + subred[i]; }
+        subred[0] = inverseSqrt(total / f32(cols) + bitcast<f32>(p[2]));
+    }
+    workgroupBarrier();
+    let inv = subred[0];
+    c = lane;
+    loop {
+        if (c >= cols) { break; }
+        y[base + c] = x[base + c] * inv * w[c];
+        c = c + 64u;
+    }
+}
+"#;
+
+/// Ordered-BF16 variant of NORM_GEMV for backbone QKV. Same 64-lane norm and
 
 /// Sum of the sixteen audio embedding rows for one frame.
 ///
@@ -2292,6 +3235,149 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 /// 45 ms of a 59 ms depth frame; the whole decode loop samples 16 times).
 /// max / sum / argmax then stay single strided passes; their reduction order is
 /// unchanged from the parity-verified version, so results are bit-identical.
+/// Subgroup-width-generic twin of `SAMPLE_TOPK_F32`. Replaces the three
+/// thread-0 256-step scans with `subgroupMax` / `subgroupAdd` and a 64-entry
+/// cross-subgroup merge. The argmax reduce keeps the exact lowest-index tie
+/// break via `subgroupMin` on the indices of lanes holding the maximum.
+pub const SAMPLE_TOPK_F32_SG: &str = r#"
+// 0=vocab 1=topk 2=temperature(bits) 3=allow_eos*2 + out_offset 4=noise row offset
+@group(0) @binding(0) var<storage, read> logits: array<f32>;
+@group(0) @binding(1) var<storage, read> noise: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+@group(0) @binding(3) var<storage, read> p: array<u32, 5>;
+var<workgroup> bins: array<atomic<u32>, 256>;
+var<workgroup> part: array<f32, 256>;
+var<workgroup> pidx: array<u32, 256>;
+var<workgroup> state: array<u32, 2>;
+var<workgroup> sub_val: array<f32, 64>;
+// 256 lanes / subgroup size 4 is the widest cross-subgroup fan-in on the
+// portability contract; the same array is reused by all three reductions.
+var<workgroup> sub_idx: array<u32, 64>;
+
+fn score(i: u32) -> f32 {
+    if (i == 0u && (p[3] & 1u) == 0u) { return -1e5; }
+    return logits[i] / bitcast<f32>(p[2]);
+}
+fn okey(v: f32) -> u32 {
+    let b = bitcast<u32>(v);
+    if ((b & 0x80000000u) != 0u) { return ~b; }
+    return b | 0x80000000u;
+}
+fn reduce_max(lane: u32, value: f32, sg: u32, sl: u32, is_active: bool) -> f32 {
+    let best = subgroupMax(select(-1e30, value, is_active));
+    if (sl == 0u) { sub_val[lane / sg] = best; }
+    workgroupBarrier();
+    var result = -1e30;
+    for (var i = 0u; i < 256u / sg; i = i + 1u) { result = max(result, sub_val[i]); }
+    workgroupBarrier();
+    return result;
+}
+fn reduce_sum(lane: u32, value: f32, sg: u32, sl: u32, is_active: bool) -> f32 {
+    let partial = subgroupAdd(select(0.0, value, is_active));
+    if (sl == 0u) { sub_val[lane / sg] = partial; }
+    workgroupBarrier();
+    var result = 0.0;
+    for (var i = 0u; i < 256u / sg; i = i + 1u) { result = result + sub_val[i]; }
+    workgroupBarrier();
+    return result;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(subgroup_size) sg: u32, @builtin(subgroup_invocation_id) sl: u32) {
+    let lane = lid.x;
+    let vocab = p[0];
+    let topk = min(p[1], vocab);
+    if (lane == 0u) {
+        state[0] = 0u;
+        state[1] = topk - 1u;
+    }
+    atomicStore(&bins[lane], 0u);
+    workgroupBarrier();
+
+    for (var digit_pass = 0u; digit_pass < 4u; digit_pass = digit_pass + 1u) {
+        let shift = 24u - 8u * digit_pass;
+        let prefix = state[0];
+        var i = lane;
+        loop {
+            if (i >= vocab) { break; }
+            let key = okey(score(i));
+            if (((key >> shift) >> 8u) == prefix) { atomicAdd(&bins[(key >> shift) & 255u], 1u); }
+            i = i + 256u;
+        }
+        workgroupBarrier();
+        if (lane == 0u) {
+            var acc = 0u;
+            let rank = state[1];
+            for (var d = 255u; ; d = d - 1u) {
+                let c = atomicLoad(&bins[d]);
+                if (acc + c > rank) {
+                    state[0] = (prefix << 8u) | d;
+                    state[1] = rank - acc;
+                    break;
+                }
+                acc = acc + c;
+            }
+        }
+        workgroupBarrier();
+        atomicStore(&bins[lane], 0u);
+        workgroupBarrier();
+    }
+    let cutoff = state[0];
+
+    var local_max = -1e30;
+    var i = lane;
+    loop {
+        if (i >= vocab) { break; }
+        let v = score(i);
+        if (okey(v) >= cutoff && v > local_max) { local_max = v; }
+        i = i + 256u;
+    }
+    let maxv = reduce_max(lane, local_max, sg, sl, true);
+
+    var local_sum = 0.0;
+    i = lane;
+    loop {
+        if (i >= vocab) { break; }
+        let v = score(i);
+        if (okey(v) >= cutoff) { local_sum = local_sum + exp(v - maxv); }
+        i = i + 256u;
+    }
+    let total = reduce_sum(lane, local_sum, sg, sl, true);
+
+    var best_ratio = -1e30;
+    var best = 0u;
+    i = lane;
+    loop {
+        if (i >= vocab) { break; }
+        let v = score(i);
+        if (okey(v) >= cutoff) {
+            let ratio = (exp(v - maxv) / total) / noise[p[4] + i];
+            if (ratio > best_ratio) { best_ratio = ratio; best = i; }
+        }
+        i = i + 256u;
+    }
+    let sg_best = subgroupMax(best_ratio);
+    let sg_index = subgroupMin(select(0xFFFFFFFFu, best, best_ratio == sg_best));
+    if (sl == 0u) {
+        let sid = lane / sg;
+        sub_val[sid] = sg_best;
+        sub_idx[sid] = sg_index;
+    }
+    workgroupBarrier();
+    var pick_ratio = -1e30;
+    var pick = 0xFFFFFFFFu;
+    for (var k = 0u; k < 256u / sg; k = k + 1u) {
+        let r = sub_val[k];
+        let index = sub_idx[k];
+        if (r > pick_ratio || (r == pick_ratio && index < pick)) {
+            pick_ratio = r;
+            pick = index;
+        }
+    }
+    if (lane == 0u) { out[p[3] >> 1u] = pick; }
+}
+"#;
 pub const SAMPLE_TOPK_F32: &str = r#"
 // 0=vocab 1=topk 2=temperature(bits) 3=allow_eos*2 + out_offset 4=noise row offset
 @group(0) @binding(0) var<storage, read> logits: array<f32>;
@@ -2946,6 +4032,7 @@ pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("ADD_SCALED_F32", ADD_SCALED_F32),
     ("ROPE_F32", ROPE_F32),
     ("ATTENTION_F32", ATTENTION_F32),
+    ("ATTENTION_DECODE_COMPACT_F32", ATTENTION_DECODE_COMPACT_F32),
     ("CONV1D_DW_F32", CONV1D_DW_F32),
     ("CONV_TRANSPOSE_F32", CONV_TRANSPOSE_F32),
     ("PHASED_INTERLEAVE_F32", PHASED_INTERLEAVE_F32),
@@ -2954,12 +4041,26 @@ pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("FILL_F32", FILL_F32),
     ("COPY_F32", COPY_F32),
     ("QKV_ATTEND_F32", QKV_ATTEND_F32),
+    ("QKV_ATTEND_COMPACT_F32", QKV_ATTEND_COMPACT_F32),
+    ("QKV_ATTEND_COMPACT_SG_F32", QKV_ATTEND_COMPACT_SG_F32),
+    ("GEMV_F32_SG", GEMV_F32_SG),
+    ("GEMV_VEC4_F32_SG", GEMV_VEC4_F32_SG),
+    ("GEMV_ADD_F32_SG", GEMV_ADD_F32_SG),
+    ("NORM_GEMV_F32_SG", NORM_GEMV_F32_SG),
+    ("NORM_GATEUP_F32_SG", NORM_GATEUP_F32_SG),
+    ("SILU_DOWN_F32_SG", SILU_DOWN_F32_SG),
+    ("GEMV_BF16_SG", GEMV_BF16_SG),
+    ("GEMV_ADD_BF16_SG", GEMV_ADD_BF16_SG),
+    ("NORM_GEMV_BF16_SG", NORM_GEMV_BF16_SG),
+    ("NORM_GATEUP_BF16_SG", NORM_GATEUP_BF16_SG),
+    ("SILU_DOWN_BF16_SG", SILU_DOWN_BF16_SG),
     ("CONV1D_REG8_F32", CONV1D_REG8_F32),
     ("GEMV_ADD_F32", GEMV_ADD_F32),
     ("NORM_GATEUP_F32", NORM_GATEUP_F32),
     ("NORM_GEMV_F32", NORM_GEMV_F32),
     ("SILU_DOWN_F32", SILU_DOWN_F32),
     ("GEMV_BF16_F32", GEMV_BF16_F32),
+    ("RMS_NORM_F32_SUBGROUP", RMS_NORM_F32_SUBGROUP),
     ("NORM_GEMV_BF16_F32", NORM_GEMV_BF16_F32),
     ("GEMV_ADD_BF16_F32", GEMV_ADD_BF16_F32),
     ("NORM_GATEUP_BF16_F32", NORM_GATEUP_BF16_F32),
@@ -2969,9 +4070,11 @@ pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("ROPE_TABLED_F32", ROPE_TABLED_F32),
     ("REPEAT_KV_F32", REPEAT_KV_F32),
     ("ELU_F32", ELU_F32),
+    ("GEMV_VEC4_F32", GEMV_VEC4_F32),
     ("GEMV_F32", GEMV_F32),
     ("EMBED_SUM_F32", EMBED_SUM_F32),
     ("SAMPLE_TOPK_F32", SAMPLE_TOPK_F32),
+    ("SAMPLE_TOPK_F32_SG", SAMPLE_TOPK_F32_SG),
     ("CONV1D_REG_GPU", CONV1D_REG_GPU),
     ("CONV1D_REG_GPU_STRIDED", CONV1D_REG_GPU_STRIDED),
     ("CLAMP_F32", CLAMP_F32),
