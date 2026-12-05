@@ -619,6 +619,21 @@ impl Lm {
         Ok(out)
     }
 
+    /// The generic layer, with no fused decode shortcut. The parity test uses
+    /// this to check the fused CPU steps against the op-by-op path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn llama_layer_generic(
+        &self,
+        prefix: &str,
+        index: usize,
+        x: &Tensor,
+        cos: &[f32],
+        sin: &[f32],
+        kv: Option<(&mut KvCache, usize, bool)>,
+    ) -> Result<Tensor> {
+        self.llama_layer_impl(prefix, index, x, cos, sin, kv, false)
+    }
+
     /// One llama layer of any stack (`prefix` is `backbone` or `decoder`).
     ///
     /// `kv` is `(cache, position, prefill)`: prefill attends over the whole input
@@ -631,12 +646,29 @@ impl Lm {
         x: &Tensor,
         cos: &[f32],
         sin: &[f32],
-        mut kv: Option<(&mut KvCache, usize, bool)>,
+        kv: Option<(&mut KvCache, usize, bool)>,
+    ) -> Result<Tensor> {
+        self.llama_layer_impl(prefix, index, x, cos, sin, kv, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn llama_layer_impl(
+        &self,
+        prefix: &str,
+        index: usize,
+        x: &Tensor,
+        cos: &[f32],
+        sin: &[f32],
+        kv: Option<(&mut KvCache, usize, bool)>,
+        allow_fused_decode: bool,
     ) -> Result<Tensor> {
         let dev = self.device();
+        // Keep K and V as separate views: the fused step borrows one tensor per
+        // stack, and the generic path below borrows them again for the same layer.
+        let mut kv = kv.map(|(c, p, f)| ((&mut c.k[..], &mut c.v[..]), p, f));
         // CPU decode (one row, cache present): the fused path is ~2x faster than
         // fourteen fork-joins. Prefill keeps the generic path.
-        if x.shape()[0] == 1 {
+        if allow_fused_decode && x.shape()[0] == 1 {
             // reborrow: the generic path below still needs `kv`
             if let Some((cache, position, false)) = kv.as_mut() {
                 if dev.is_gpu() {
@@ -649,8 +681,18 @@ impl Lm {
                     // synthesis silently fell back to the 14-op generic layer
                     // (176 extra dispatches and bind groups per frame) even
                     // though QKV_ATTEND_F32 was already 2048 wide.
-                    if *position < crate::lm::MAX_CONTEXT && cache.capacity > *position {
-                        return self.llama_layer_gpu_fused_step(prefix, index, x, cache, *position);
+                    // Each per-layer K tensor has one row per cache slot, so its
+                    // row count is the capacity the old guard tested.
+                    if *position < crate::lm::MAX_CONTEXT
+                        && cache.0[index].shape()[0] > *position
+                    {
+                        return self.llama_layer_gpu_fused_step(
+                            prefix,
+                            index,
+                            x,
+                            cache,
+                            *position,
+                        );
                     }
                 } else {
                     // bf16 checkpoints (VoiceClone) keep their weights in bf16: half the
@@ -688,8 +730,8 @@ impl Lm {
 
         let mut attended = dev.uninit([frames, q_dim])?;
         match kv {
-            Some((cache, position, prefill)) => {
-                let (cache_k, cache_v) = (&mut cache.k[index], &mut cache.v[index]);
+            Some(((cache_k, cache_v), position, prefill)) => {
+                let (cache_k, cache_v) = (&mut cache_k[index], &mut cache_v[index]);
                 let mut k_full = dev.uninit([frames, q_dim])?;
                 let mut v_full = dev.uninit([frames, q_dim])?;
                 ops::repeat_kv(dev, &k, &mut k_full, KV_HEADS, HEADS, HEAD_DIM)?;
@@ -735,16 +777,18 @@ impl Lm {
                         frames,
                     )?;
                 } else {
-                    ops::attention_decode(
-                        dev,
-                        &q,
-                        &k_full,
-                        &v_full,
-                        &mut attended,
+                    // Generic decode: attend over the compact GQA cache row by
+                    // row, the op-by-op counterpart of the fused attention step.
+                    cpu_ops::attention_decode_gqa(
+                        q.cpu_slice()?,
+                        cache_k.cpu_slice()?,
+                        cache_v.cpu_slice()?,
+                        attended.cpu_slice_mut()?,
                         position + 1,
                         HEADS,
+                        KV_HEADS,
                         HEAD_DIM,
-                    )?;
+                    );
                 }
             }
             None => {
@@ -852,7 +896,8 @@ impl Lm {
     /// A layer is fourteen tiny ops of 512-2048 elements; each `par_*` call costs
     /// more in fork-join than the arithmetic it parallelises. This runs the same
     /// math in five parallel regions and never materialises the intermediate
-    /// tensors. Verified against the generic path by the LM parity tests.
+    /// tensors. The attention reads the compact KV cache directly with grouped
+    /// query heads; the LM CPU decode parity test checks every step position.
     fn llama_layer_cpu_step(
         &self,
         prefix: &str,
@@ -860,7 +905,7 @@ impl Lm {
         x: &Tensor,
         cos: &[f32],
         sin: &[f32],
-        cache: &mut KvCache,
+        cache: &mut (&mut [Tensor], &mut [Tensor]),
         position: usize,
     ) -> Result<Tensor> {
         let dev = self.device();
@@ -889,34 +934,19 @@ impl Lm {
         let (k, v) = rest.split_at_mut(kv_dim);
         cpu_ops::rope_tabled(q, cos, sin, 1, HEADS, HEAD_DIM);
         cpu_ops::rope_tabled(k, cos, sin, 1, KV_HEADS, HEAD_DIM);
-        cpu_ops::write_rows(cache.k[index].cpu_slice_mut()?, k, kv_dim, position);
-        cpu_ops::write_rows(cache.v[index].cpu_slice_mut()?, v, kv_dim, position);
-        let mut k_full = vec![0.0f32; q_dim];
-        let mut v_full = vec![0.0f32; q_dim];
-        cpu_ops::repeat_kv(
-            cache.k[index].cpu_slice()?,
-            &mut k_full,
-            position + 1,
-            KV_HEADS,
-            HEADS,
-            HEAD_DIM,
-        );
-        cpu_ops::repeat_kv(
-            cache.v[index].cpu_slice()?,
-            &mut v_full,
-            position + 1,
-            KV_HEADS,
-            HEADS,
-            HEAD_DIM,
-        );
+        cpu_ops::write_rows(cache.0[index].cpu_slice_mut()?, k, kv_dim, position);
+        cpu_ops::write_rows(cache.1[index].cpu_slice_mut()?, v, kv_dim, position);
         let mut attended = vec![0.0f32; q_dim];
-        cpu_ops::attention_decode(
+        // Attend straight over the compact KV cache: every query head maps to
+        // its KV head, so no expanded copy (and no second size to keep in sync).
+        cpu_ops::attention_decode_gqa(
             q,
-            &k_full,
-            &v_full,
+            cache.0[index].cpu_slice()?,
+            cache.1[index].cpu_slice()?,
             &mut attended,
             position + 1,
             HEADS,
+            KV_HEADS,
             HEAD_DIM,
         );
 
@@ -1145,7 +1175,7 @@ impl Lm {
         prefix: &str,
         index: usize,
         x: &Tensor,
-        cache: &mut KvCache,
+        cache: &mut (&mut [Tensor], &mut [Tensor]),
         position: usize,
     ) -> Result<Tensor> {
         let dev = self.device();
@@ -1203,7 +1233,7 @@ impl Lm {
         );
         lap("qkv", &mut tick);
         {
-            let (cache_k, cache_v) = (&mut cache.k[index], &mut cache.v[index]);
+            let (cache_k, cache_v) = (&mut cache.0[index], &mut cache.1[index]);
             crate::gpu_ops::qkv_attend_compact_f32(
                 gpu,
                 qkv.gpu_buffer()?,
@@ -1772,7 +1802,7 @@ impl Lm {
         x: &Tensor,
         cos: &[f32],
         sin: &[f32],
-        cache: &mut KvCache,
+        cache: &mut (&mut [Tensor], &mut [Tensor]),
         position: usize,
     ) -> Result<Tensor> {
         let dev = self.device();
@@ -1792,8 +1822,8 @@ impl Lm {
                 &row,
                 input_norm.cpu_slice()?,
                 w,
-                cache.k[index].cpu_slice_mut()?,
-                cache.v[index].cpu_slice_mut()?,
+                cache.0[index].cpu_slice_mut()?,
+                cache.1[index].cpu_slice_mut()?,
                 &mut attended,
                 cos,
                 sin,

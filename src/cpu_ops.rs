@@ -424,6 +424,7 @@ pub fn add_scaled(a: &[f32], b: &[f32], scale: &[f32], y: &mut [f32], cols: usiz
 
 /// Rotary position embedding, rotate-half form.
 pub fn rope(x: &mut [f32], frames: usize, heads: usize, head_dim: usize, theta: f32) {
+    assert_eq!(x.len(), frames * heads * head_dim, "rope input");
     let half = head_dim / 2;
     let stride = heads * head_dim;
     let body = |(t, row): (usize, &mut [f32])| {
@@ -463,6 +464,10 @@ pub fn attention(
     window: usize,
 ) {
     let stride = heads * head_dim;
+    assert_eq!(q.len(), frames * stride, "attention q");
+    assert_eq!(k.len() % stride, 0, "attention k rows");
+    assert_eq!(v.len(), k.len(), "attention v rows");
+    assert_eq!(out.len(), frames * stride, "attention output");
     let scale = 1.0 / (head_dim as f32).sqrt();
     out.par_chunks_mut(stride)
         .enumerate()
@@ -784,10 +789,83 @@ fn erf(v: f32) -> f32 {
     sign * y
 }
 
-/// Copy `rows` rows of `src` into `dst` at row `offset`.
+/// Copy `src.len() / cols` rows of `src` into `dst` at row `offset`.
 pub fn write_rows(dst: &mut [f32], src: &[f32], cols: usize, offset: usize) {
+    assert!(cols > 0, "write_rows: cols must be positive");
+    assert_eq!(src.len() % cols, 0, "write_rows: source is not row-aligned");
+    let rows = src.len() / cols;
+    assert!(
+        (offset + rows) * cols <= dst.len(),
+        "write_rows: {rows} rows at {offset} overflow a {}-row destination",
+        dst.len() / cols
+    );
     let start = offset * cols;
     dst[start..start + src.len()].copy_from_slice(src);
+}
+
+/// Single-query attention over a compact GQA KV cache of `len` rows: query head
+/// `h` reads KV head `h / (heads / kv_heads)`. K/V are laid out as `[len,
+/// kv_heads * head_dim]`; scores accumulate over `i` in ascending order and
+/// values over `j`, matching expand-then-attend bit for bit.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_decode_gqa(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    len: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) {
+    assert_eq!(q.len(), heads * head_dim, "attention_decode_gqa q");
+    assert_eq!(out.len(), heads * head_dim, "attention_decode_gqa output");
+    let kv_cols = kv_heads * head_dim;
+    assert_eq!(k.len() % kv_cols, 0, "attention_decode_gqa k rows");
+    assert_eq!(v.len(), k.len(), "attention_decode_gqa v rows");
+    assert!(
+        len * kv_cols <= k.len(),
+        "attention_decode_gqa needs {len} cache rows, got {}",
+        k.len() / kv_cols
+    );
+    assert!(
+        kv_heads > 0 && heads >= kv_heads && heads.is_multiple_of(kv_heads),
+        "attention_decode_gqa heads {heads} / kv_heads {kv_heads}"
+    );
+
+    let rep = heads / kv_heads;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    out.par_chunks_mut(head_dim)
+        .enumerate()
+        .take(heads)
+        .for_each(|(head, dst)| {
+            let qo = head * head_dim;
+            let ko = (head / rep) * head_dim;
+            let mut scores = vec![0.0f32; len];
+            let mut maxs = f32::NEG_INFINITY;
+            for (j, score) in scores.iter_mut().enumerate() {
+                let base = j * kv_cols + ko;
+                let mut acc = 0.0f32;
+                for i in 0..head_dim {
+                    acc += q[qo + i] * k[base + i];
+                }
+                *score = acc * scale;
+                maxs = maxs.max(*score);
+            }
+            let mut sum = 0.0f32;
+            for score in scores.iter_mut() {
+                *score = (*score - maxs).exp();
+                sum += *score;
+            }
+            let inv = 1.0 / sum;
+            for i in 0..head_dim {
+                let mut acc = 0.0f32;
+                for (j, score) in scores.iter().enumerate() {
+                    acc += score * v[j * kv_cols + ko + i];
+                }
+                dst[i] = acc * inv;
+            }
+        });
 }
 
 /// Single-query attention over a KV cache of `len` rows.
@@ -800,7 +878,16 @@ pub fn attention_decode(
     heads: usize,
     head_dim: usize,
 ) {
+    assert_eq!(q.len(), heads * head_dim, "attention_decode q");
+    assert_eq!(out.len(), heads * head_dim, "attention_decode output");
     let stride = heads * head_dim;
+    assert_eq!(k.len() % stride, 0, "attention_decode k rows");
+    assert_eq!(v.len(), k.len(), "attention_decode v rows");
+    assert!(
+        len * stride <= k.len(),
+        "attention_decode needs {len} cache rows, got {}",
+        k.len() / stride
+    );
     let scale = 1.0 / (head_dim as f32).sqrt();
     out.par_chunks_mut(head_dim)
         .enumerate()
@@ -865,6 +952,25 @@ pub fn qkv_attend_bf16(
     let kv_rows = kv_heads * head_dim;
     let stride = kv_heads * head_dim; // compact GQA cache layout
     let scale = 1.0 / (head_dim as f32).sqrt();
+    assert!(
+        kv_heads > 0 && heads >= kv_heads && heads.is_multiple_of(kv_heads),
+        "qkv_attend_bf16 heads {heads} / kv_heads {kv_heads}"
+    );
+    assert_eq!(x.len(), cols, "qkv_attend_bf16 x");
+    assert_eq!(norm_w.len(), cols, "qkv_attend_bf16 norm weight");
+    assert_eq!(attended.len(), q_rows, "qkv_attend_bf16 output");
+    assert_eq!(cos.len(), head_dim, "qkv_attend_bf16 cos");
+    assert_eq!(sin.len(), head_dim, "qkv_attend_bf16 sin");
+    let qkv_rows = q_rows + 2 * kv_rows;
+    assert_eq!(qkv_w.len(), qkv_rows * cols * 2, "qkv_attend_bf16 weights");
+    assert_eq!(cache_k.len() % stride, 0, "qkv_attend_bf16 k cache rows");
+    assert_eq!(cache_v.len(), cache_k.len(), "qkv_attend_bf16 v cache rows");
+    assert!(
+        (position + 1) * stride <= cache_k.len(),
+        "qkv_attend_bf16 needs {} cache rows, got {}",
+        position + 1,
+        cache_k.len() / stride
+    );
     let kv_per_head = heads / kv_heads;
 
     let mut normed = vec![0.0f32; cols];
@@ -979,6 +1085,9 @@ pub fn rope_tabled(
 ) {
     let half = head_dim / 2;
     let stride = heads * head_dim;
+    assert_eq!(x.len(), frames * stride, "rope_tabled input");
+    assert_eq!(cos.len(), frames * head_dim, "rope_tabled cos");
+    assert_eq!(sin.len(), frames * head_dim, "rope_tabled sin");
     let body = |(t, row): (usize, &mut [f32])| {
         for h in 0..heads {
             let base = h * head_dim;
@@ -1014,6 +1123,12 @@ pub fn repeat_kv(
     let rep = heads / kv_heads;
     let src_stride = kv_heads * head_dim;
     let dst_stride = heads * head_dim;
+    assert!(
+        kv_heads > 0 && heads >= kv_heads && heads.is_multiple_of(kv_heads),
+        "repeat_kv heads {heads} / kv_heads {kv_heads}"
+    );
+    assert_eq!(x.len(), frames * src_stride, "repeat_kv source");
+    assert_eq!(y.len(), frames * dst_stride, "repeat_kv destination");
     y.par_chunks_mut(dst_stride)
         .enumerate()
         .take(frames)
@@ -1328,8 +1443,14 @@ pub fn rms_norm_gemv(
     rows: usize,
     eps: f32,
 ) {
-    debug_assert_eq!(x.len(), cols);
-    debug_assert_eq!(y.len(), rows);
+    assert!(cols > 0, "rms_norm_gemv: cols must be positive");
+    assert_eq!(x.len(), cols, "rms_norm_gemv input");
+    assert_eq!(norm_w.len(), cols, "rms_norm_gemv norm weight");
+    assert_eq!(y.len(), rows, "rms_norm_gemv output");
+    assert_eq!(w.len(), rows * cols, "rms_norm_gemv weight");
+    if let Some(b) = bias {
+        assert_eq!(b.len(), rows, "rms_norm_gemv bias");
+    }
     // Norm preamble: 512 elements, cheaper serial than a fork.
     let mut normed = vec![0.0f32; cols];
     let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / cols as f32;
@@ -1358,8 +1479,10 @@ pub fn rms_norm_gemv(
 
 /// `y = W @ x + residual`: projection and residual add in one pass.
 pub fn gemv_add(x: &[f32], w: &[f32], residual: &[f32], y: &mut [f32], k: usize, n: usize) {
-    debug_assert_eq!(x.len(), k);
-    debug_assert_eq!(y.len(), n);
+    assert_eq!(x.len(), k, "gemv_add input");
+    assert_eq!(y.len(), n, "gemv_add output");
+    assert_eq!(residual.len(), n, "gemv_add residual");
+    assert_eq!(w.len(), n * k, "gemv_add weight");
     let dot = |r: usize| -> f32 {
         let row = &w[r * k..(r + 1) * k];
         let acc = if avx2_available() {
@@ -1386,7 +1509,11 @@ pub fn silu_gemv(
     inter: usize,
     n: usize,
 ) {
-    debug_assert_eq!(y.len(), n);
+    assert_eq!(gate.len(), inter, "silu_gemv gate");
+    assert_eq!(up.len(), inter, "silu_gemv up");
+    assert_eq!(residual.len(), n, "silu_gemv residual");
+    assert_eq!(y.len(), n, "silu_gemv output");
+    assert_eq!(w.len(), n * inter, "silu_gemv weight");
     let mut act = vec![0.0f32; inter];
     for i in 0..inter {
         let g = gate[i];
@@ -1829,6 +1956,14 @@ pub fn rms_norm_gemv_bf16(
     _rows: usize,
     eps: f32,
 ) {
+    assert!(cols > 0, "rms_norm_gemv_bf16: cols must be positive");
+    assert_eq!(x.len(), cols, "rms_norm_gemv_bf16 input");
+    assert_eq!(norm_w.len(), cols, "rms_norm_gemv_bf16 norm weight");
+    assert_eq!(y.len(), _rows, "rms_norm_gemv_bf16 output");
+    assert_eq!(w.len(), _rows * cols * 2, "rms_norm_gemv_bf16 weight");
+    if let Some(b) = bias {
+        assert_eq!(b.len(), _rows, "rms_norm_gemv_bf16 bias");
+    }
     let mut normed = vec![0.0f32; cols];
     let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / cols as f32;
     let inv = 1.0 / (mean_sq + eps).sqrt();
@@ -1847,6 +1982,10 @@ pub fn rms_norm_gemv_bf16(
 
 /// bf16 twin of [`gemv_add`].
 pub fn gemv_add_bf16(x: &[f32], w: &[u8], residual: &[f32], y: &mut [f32], k: usize, _n: usize) {
+    assert_eq!(x.len(), k, "gemv_add_bf16 input");
+    assert_eq!(residual.len(), _n, "gemv_add_bf16 residual");
+    assert_eq!(y.len(), _n, "gemv_add_bf16 output");
+    assert_eq!(w.len(), _n * k * 2, "gemv_add_bf16 weight");
     let dot = |r: usize| -> f32 {
         let row = &w[r * k * 2..(r + 1) * k * 2];
         dot_bf16(x, row, k) + residual[r]
@@ -1867,6 +2006,11 @@ pub fn silu_gemv_bf16(
     inter: usize,
     _n: usize,
 ) {
+    assert_eq!(gate.len(), inter, "silu_gemv_bf16 gate");
+    assert_eq!(up.len(), inter, "silu_gemv_bf16 up");
+    assert_eq!(residual.len(), _n, "silu_gemv_bf16 residual");
+    assert_eq!(y.len(), _n, "silu_gemv_bf16 output");
+    assert_eq!(w.len(), _n * inter * 2, "silu_gemv_bf16 weight");
     let mut act = vec![0.0f32; inter];
     for i in 0..inter {
         let g = gate[i];
