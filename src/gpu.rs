@@ -113,7 +113,9 @@ fn device_type_label(kind: wgpu::DeviceType) -> &'static str {
 /// Which adapter to take, decoded from `--device`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdapterRequest {
-    /// Restrict to one graphics API (`None` = any of Vulkan/Metal/GL).
+    /// Restrict to one graphics API. `None` is unpinned: the OS's native
+    /// compute backends are probed first and `Gl` only if they expose no adapter
+    /// at all (see [`backend_plan`]).
     pub api: Option<wgpu::Backend>,
     /// Index within the API's own adapter list.
     pub api_index: usize,
@@ -199,6 +201,76 @@ pub fn api_rank(backend: wgpu::Backend) -> u8 {
     }
 }
 
+/// The native compute backends of this OS, best first.
+///
+/// `Gl` is deliberately absent. On Windows the GL backend is WGL: creating its
+/// `Instance` starts a hidden-window helper thread and loads `opengl32.dll` plus
+/// the vendor's *OpenGL* ICD (Intel's `igxelpgicd64.dll`, for example) even when
+/// nothing ever drives it. That load must not happen in a Vulkan run at all - an
+/// unused GL instance outlives the probe (the device keeps the whole
+/// `wgpu_core::Global`, and with it every initialized backend, alive for the
+/// process), and that OpenGL ICD then faults while unloading itself inside
+/// `LdrShutdownProcess`. GL is still offered, one tier down.
+pub fn primary_backends() -> Vec<wgpu::Backend> {
+    let mac = cfg!(target_os = "macos") || cfg!(target_os = "ios");
+    if mac {
+        // Metal is the OS compute API there; Vulkan needs a portability layer.
+        vec![wgpu::Backend::Metal, wgpu::Backend::Vulkan]
+    } else {
+        vec![wgpu::Backend::Vulkan, wgpu::Backend::Metal]
+    }
+}
+
+/// The last-resort backend tier, probed only when the native tier found nothing.
+pub fn fallback_backends() -> Vec<wgpu::Backend> {
+    vec![wgpu::Backend::Gl]
+}
+
+/// One probing tier: the backends to try, in this order, each in its own
+/// single-backend `wgpu::Instance`. A tier is only reached when *every* backend
+/// of the tier above it exposed zero adapters.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BackendTier {
+    pub backends: Vec<wgpu::Backend>,
+}
+
+/// Which backends to initialize for `request`, best tier first.
+///
+/// An explicit `vulkan` / `metal` / `gl` pins the plan to that one backend and
+/// nothing else is ever initialized. Everything else (`auto`, `gpu`, `cuda`, a
+/// name substring, `#N`) is unpinned: the OS's native compute backends first,
+/// `Gl` only if those expose no adapter at all. Pure, so the tiering is testable
+/// without a GPU.
+pub fn backend_plan(request: Option<&AdapterRequest>) -> Vec<BackendTier> {
+    match request.and_then(|request| request.api) {
+        Some(api) => vec![BackendTier {
+            backends: vec![api],
+        }],
+        None => vec![
+            BackendTier {
+                backends: primary_backends(),
+            },
+            BackendTier {
+                backends: fallback_backends(),
+            },
+        ],
+    }
+}
+
+/// Human-readable plan, e.g. `vulkan/metal, then gl`.
+fn plan_label(plan: &[BackendTier]) -> String {
+    plan.iter()
+        .map(|tier| {
+            tier.backends
+                .iter()
+                .map(|backend| backend_name(*backend))
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect::<Vec<_>>()
+        .join(", then ")
+}
+
 /// Discrete before integrated before virtual before CPU: the LM decode is
 /// latency bound and the codec is ~300 GFLOP, so the fastest device wins over
 /// the first one enumerated.
@@ -212,20 +284,51 @@ pub fn device_type_rank(kind: wgpu::DeviceType) -> u8 {
     }
 }
 
-fn instance_backends() -> wgpu::Backends {
-    wgpu::Backends::VULKAN | wgpu::Backends::GL | wgpu::Backends::METAL
-}
-
-fn enumerate_adapters() -> Result<Vec<wgpu::Adapter>> {
+/// Enumerate one backend's adapters, in an `Instance` that initializes that
+/// backend and no other.
+///
+/// The instance is returned with its adapters because it has to outlive them
+/// (`Adapter` needs the driver context it was enumerated from). Handing it back
+/// instead of keeping it in a long-lived struct is what lets a losing backend be
+/// torn down before the next one is initialized.
+fn probe_backend(backend: wgpu::Backend) -> (wgpu::Instance, Vec<wgpu::Adapter>) {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = instance_backends();
+    desc.backends = wgpu::Backends::from(backend);
     let backends = desc.backends;
     let instance = wgpu::Instance::new(desc);
     let adapters = pollster::block_on(instance.enumerate_adapters(backends));
-    if adapters.is_empty() {
-        bail!("no wgpu adapter (Vulkan/GL/Metal) found");
+    (instance, adapters)
+}
+
+/// Walk the plan and return the first backend that exposes an adapter.
+///
+/// Tiers are all-or-nothing: the fallback tier is only initialized when the
+/// native tier reported no adapter at all. That is what keeps a `#N` index out
+/// of range, or a name substring that matches nothing, from silently taking the
+/// process through the GL backend - such a miss is reported against the native
+/// adapter list instead.
+fn probe_plan(plan: &[BackendTier]) -> Option<(wgpu::Instance, Vec<wgpu::Adapter>)> {
+    for tier in plan {
+        for &backend in &tier.backends {
+            let (instance, adapters) = probe_backend(backend);
+            if !adapters.is_empty() {
+                return Some((instance, adapters));
+            }
+            // Nothing here: drop the instance (and its backend's driver state)
+            // before the next backend is initialized.
+            drop(instance);
+        }
     }
-    Ok(adapters)
+    None
+}
+
+/// No adapter was enumerated for any backend in the plan.
+fn no_probed_adapter(spec: &str, plan: &[BackendTier]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "no wgpu adapter found for --device {spec:?} (probed {}); \
+         use auto, cpu, gpu, vulkan[:N], metal[:N], gl[:N], #N or a name substring",
+        plan_label(plan)
+    )
 }
 
 /// Ranked adapter list: `(rank, adapter)`, best first.
@@ -367,8 +470,15 @@ fn open_pipeline_cache(
 }
 
 /// Every adapter on this machine, in the order `#N` index them.
+///
+/// Probed exactly like [`Gpu::new`] opens one: native compute backends first,
+/// `Gl` only when they expose nothing at all.
 pub fn list_adapters() -> Result<Vec<DeviceCaps>> {
-    let adapters = ranked_adapters(enumerate_adapters()?);
+    let plan = backend_plan(None);
+    let Some((_probe, adapters)) = probe_plan(&plan) else {
+        return Err(no_probed_adapter("auto", &plan));
+    };
+    let adapters = ranked_adapters(adapters);
     Ok(adapters
         .iter()
         .map(|adapter| caps_of(&adapter.get_info(), adapter.features(), &adapter.limits()))
@@ -785,8 +895,18 @@ impl Gpu {
             None => AdapterRequest::default(),
             Some(text) => parse_adapter_spec(text)?,
         };
-        let adapters = ranked_adapters(enumerate_adapters()?);
-        let adapter = pick_adapter(&adapters, &request, spec.unwrap_or("auto"))?;
+        let spec_text = spec.unwrap_or("auto");
+        // One backend per `wgpu::Instance`, and only the backends the plan
+        // needs: a losing backend's instance - and the driver it loaded - is
+        // dropped while probing, so the device below is the only thing that
+        // keeps a backend alive. `_probe` is that winning instance; the
+        // `Device` shares its `wgpu_core::Global`, so it stays loaded for as
+        // long as the device does and no further.
+        let plan = backend_plan(Some(&request));
+        let (_probe, adapters) =
+            probe_plan(&plan).ok_or_else(|| no_probed_adapter(spec_text, &plan))?;
+        let adapters = ranked_adapters(adapters);
+        let adapter = pick_adapter(&adapters, &request, spec_text)?.clone();
         let info = adapter.get_info();
         // Ask for what the adapter actually offers. `Features::empty()` used to
         // be requested here, which silently disabled the disk pipeline cache and
