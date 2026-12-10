@@ -3329,7 +3329,14 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         var g = lane;
         loop {
             if (g >= groups) { break; }
-            let wv = select(up_w[base + g], gate_w[base + g], use_gate);
+            // `select(a, b, c)` evaluates both operands, so the old form streamed both
+            // the gate and the up row for every output row: twice the weights.
+            var wv: vec4<f32>;
+            if (use_gate) {
+                wv = gate_w[base + g];
+            } else {
+                wv = up_w[base + g];
+            }
             let nv = normed[g];
             a0 = a0 + wv.x * nv.x;
             a1 = a1 + wv.y * nv.y;
@@ -3446,7 +3453,14 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         let base = (row % inter) * groups;
         let use_gate = row < inter;
         for (var g = lane; g < groups; g = g + 32u) {
-            let wv = select(up_w[base + g], gate_w[base + g], use_gate);
+            // `select(a, b, c)` evaluates both operands, so the old form streamed both
+            // the gate and the up row for every output row: twice the weights.
+            var wv: vec4<f32>;
+            if (use_gate) {
+                wv = gate_w[base + g];
+            } else {
+                wv = up_w[base + g];
+            }
             let nv = normed[g];
             a0 = a0 + wv.x * nv.x;
             a1 = a1 + wv.y * nv.y;
@@ -4018,7 +4032,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         var g = lane;
         loop {
             if (g >= groups) { break; }
-            let wv = select(up_w[base + g], gate_w[base + g], use_gate);
+            var wv: vec4<u32>;
+            if (use_gate) {
+                wv = gate_w[base + g];
+            } else {
+                wv = up_w[base + g];
+            }
             let n0 = normed[g * 2u];
             let n1 = normed[g * 2u + 1u];
             a0 = a0 + lo(wv.x) * n0.x + hi(wv.x) * n0.y;
@@ -4095,7 +4114,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         let base = (row % inter) * groups;
         let use_gate = row < inter;
         for (var g = lane; g < groups; g = g + 32u) {
-            let wv = select(up_w[base + g], gate_w[base + g], use_gate);
+            var wv: vec4<u32>;
+            if (use_gate) {
+                wv = gate_w[base + g];
+            } else {
+                wv = up_w[base + g];
+            }
             let n0 = normed[g * 2u];
             let n1 = normed[g * 2u + 1u];
             a0 = a0 + lo(wv.x) * n0.x + hi(wv.x) * n0.y;
