@@ -443,6 +443,11 @@ impl Codec {
                     (7 - 1) * dilation,
                     Some((&a1, &b1)),
                 )?;
+                if profile {
+                    gpu.sync();
+                    eprintln!("      k7 unit{unit}: {:.3}s", phase.elapsed().as_secs_f64());
+                    phase = std::time::Instant::now();
+                }
                 // act2 SnakeBeta + conv2(1x1) + residual in one GEMM dispatch.
                 let (a2, b2) = self.snake_vec4_tables(
                     &format!("{up}.act2.alpha"),
