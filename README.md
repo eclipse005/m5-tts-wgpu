@@ -2,7 +2,7 @@
 
 **M5-TTS speech synthesis in Rust with wgpu — 50M multi-token-prediction TTS, zero-shot voice cloning, multi-dialect Chinese, hand-written CPU twin.**
 
-[![Build](https://img.shields.io/github/actions/workflow/status/eclipse005/m5-tts-wgpu/build.yml?branch=main&style=flat-square&label=build)](https://github.com/eclipse005/m5-tts-wgpu/actions/workflows/build.yml) [![GitHub stars](https://img.shields.io/github/stars/eclipse005/m5-tts-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/m5-tts-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/m5-tts-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/m5-tts-wgpu/network/members) [![License](https://img.shields.io/github/license/eclipse005/m5-tts-wgpu?style=flat-square&color=16a34a)](LICENSE) [![Rust](https://img.shields.io/badge/Rust-2021-CE422B?style=flat-square&logo=rust&logoColor=white)](#install) [![wgpu](https://img.shields.io/badge/wgpu-30-0F7B6C?style=flat-square)](https://github.com/gfx-rs/wgpu)
+[![GitHub stars](https://img.shields.io/github/stars/eclipse005/m5-tts-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/m5-tts-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/m5-tts-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/m5-tts-wgpu/network/members) [![Build](https://img.shields.io/github/actions/workflow/status/eclipse005/m5-tts-wgpu/build.yml?branch=main&style=flat-square&label=build)](https://github.com/eclipse005/m5-tts-wgpu/actions/workflows/build.yml) [![License](https://img.shields.io/github/license/eclipse005/m5-tts-wgpu?style=flat-square&color=16a34a)](LICENSE)
 
 [![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square)](#install) [![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=111111)](#install) [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white)](#install)
 
@@ -68,7 +68,7 @@ m5-tts inspect --model ./M5-TTS-50M-CustomVoice --codec ./M5-TTS-Audio-Tokenizer
 # bundle ok
 ```
 
-### Quick start
+### Quick Start
 
 Preset speaker — load the **CustomVoice** bundle, pick a trained speaker id:
 
@@ -153,95 +153,11 @@ let out = pipeline.synthesize(&args)?;      // out.audio: Vec<f32> at out.sample
 m5_tts_wgpu::audio::write_wav("hello.wav".as_ref(), &out.audio, out.sample_rate)?;
 ```
 
-`Pipeline::load` uploads the ~1.1 GB of weights once (≈3 s on the card below);
-after that a synthesis is a few hundred milliseconds of compute per second of
-audio. The pipeline holds `Rc` internally and is **not `Send`**: keep it on the
-thread that created it.
+A model is loaded once and reused across calls. The pipeline holds `Rc` internally and is **not `Send`**: keep it on the thread that created it.
 
 ### Long text
 
-The model speaks one utterance per pass: its 2048 positions have to hold both the
-text and the ~80 ms of audio each text token becomes. The reference lets you ask
-for up to 90 s and otherwise truncates at 40 s. This port reads a long script to
-its end instead:
-
-* the text is cut **at sentence and clause boundaries** into utterances of about
-  one reference utterance (`--max-audio-length-ms`, 40 s by default), decided by
-  *semantic length* — one unit per CJK character, one per Latin word — so the
-  same text always splits the same way;
-* every utterance is a normal pass with the same voice conditioning, so preset and
-  cloned voices behave identically, and a text that fits one pass produces
-  byte-identical audio to the explicit path;
-* seams get a uniform 150 ms pause, because the model's own trailing silence
-  ranges from nothing to over a second;
-* a fragment that hits the frame cap, or that comes back faster (or slower) than
-  speech can be, is halved and redone — truncated or babbled audio is never
-  emitted, and only that fragment is repeated.
-
-Measured on a 571-character bedtime script with a cloned voice: 5 utterances,
-100.9 s of audio, RTF 0.38, no retries. A 2288-character script: 20 utterances,
-556.8 s, RTF 0.38.
-
-### How close is it to the reference?
-
-Every stage was compared against goldens dumped from the Python implementation —
-the harness drove the port rather than the runtime, and is not part of this
-repository. What it established:
-
-| Stage | Measure | Result |
-|---|---|---|
-| 31-scenario matrix (both backends, both bundles) | sampled codes, frame by frame | **identical**, 0 mismatching codes |
-| decoded PCM per scenario | SNR against the reference waveform | ≥ 60 dB gate, all pass |
-| long generation (repeated runs) | bit reproducibility | identical codes and PCM |
-| prompt preprocessing | `prepare_prompt` trimming, both silence thresholds | matches, including the 44.1 kHz and stereo sources |
-| text normalisation | FST chain, per language | matches the reference's automata |
-
-Speech rate on a Tesla P104 (Vulkan), 7.4 s of audio, prompt included:
-
-| Configuration | RTF ↓ |
-|---|---|
-| Python reference, PyTorch + CUDA, same card | 0.77 |
-| This port, GPU | 0.45 |
-| This port, GPU, long script (571 chars) | 0.38 |
-| This port, CPU (`--device cpu`) | 0.83 |
-
-RTF is synthesis time divided by generated audio duration; loading is excluded
-(the load is ~3 s, of which the weight upload dominates). The card's power state
-alone moves a single measurement by up to 2×, so treat these as same-window
-comparisons, not absolutes.
-
-### Tests
-
-```bash
-cargo test --release         # 18 in-source tests, no assets needed
-```
-
-They cover the text front end and the splitter (`long_audio`: lossless
-concatenation, budget sweep, sentence-boundary preference), the conditioning
-format, the checkpoint contract, bf16 weight handling and the OpenCC tables. The
-numerical comparison behind the table above lived in a separate harness and is
-gone with the tuning work; what a clean checkout carries is the unit suite, the
-shipped `tn_data/`, and the measured numbers.
-
-### Layout
-
-```
-src/
-  main.rs, lib.rs            CLI (`synth`, `inspect`) and the crate surface
-  pipeline.rs                load, prompt encoding, prefill, frame loop, decode
-  long_audio.rs              semantic-length splitting for long scripts
-  conditioning.rs, tok.rs    the <|caption|>… prompt format, tokenizer
-  tn.rs, tn_data/            the reference's compiled pynini automata
-  opencc.rs                  s2hk traditional conversion for Cantonese
-  audio.rs                   WAV I/O, torchaudio-compatible resampling, prompt trimming
-  device.rs, ops.rs          device-independent tensors and the op seam
-  gpu.rs, gpu_ops.rs         wgpu device, submit batching, buffer pool
-  shaders.rs                 WGSL kernels: GEMV, attention, norms, conv, sampler
-  cpu_ops.rs                 hand-written CPU kernels (SIMD + rayon)
-  lm/                        backbone (llama-30M), depth decoder (llama-20M), sampler
-  codec/                     Qwen 12 Hz speech codec: encoder, SEANet decoder, quantiser
-  weights.rs, config.rs      safetensors and the checkpoint contract
-```
+The model synthesizes one utterance per pass. For longer scripts, the text is split at sentence boundaries (about 40 s per utterance by default, `--max-audio-length-ms`) and synthesized utterance by utterance with the same voice conditioning, so a long script is read to its end instead of being truncated.
 
 ### Why wgpu?
 
@@ -262,7 +178,7 @@ DX12 is compiled out on purpose, as in the sibling
 `gpu-allocator` in a host that pins `windows = 0.61`. Add the feature back if your
 host needs it; inference is identical.
 
-### Project status
+### Project Status
 
 Functionally complete against `inference.py`: same arguments and checks, cloning and
 preset speakers, all six languages plus both dialects, the reference's text
