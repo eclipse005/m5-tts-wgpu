@@ -4248,6 +4248,27 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>,
     if (lane == 0u) { out[p[3] >> 1u] = pick; }
 }
 "#;
+/// [`SAMPLE_TOPK_F32_SG`] with the embedding gather folded in.
+///
+/// The depth decoder always samples a codebook and then gathers that token's
+/// embedding row; doing it here removes one dispatch per codebook (17 a frame)
+/// and the two are in the same workgroup, so the row is read right after the
+/// token is written. Pure copy, same values, same order — the projection that
+/// reads the row is a later dispatch either way.
+pub fn sample_topk_embed(sg: bool) -> String {
+    let base = if sg { SAMPLE_TOPK_F32_SG } else { SAMPLE_TOPK_F32 };
+    let mut text = base.replace(
+        "@group(0) @binding(3) var<storage, read> p: array<u32, 5>;",
+        "@group(0) @binding(3) var<storage, read> table: array<f32>;\n\
+         @group(0) @binding(4) var<storage, read_write> embed_out: array<f32>;\n\
+         @group(0) @binding(5) var<storage, read> p: array<u32, 6>;",
+    );
+    let gather = "    workgroupBarrier();\n    let cb = p[3] >> 1u;\n    let base = (cb * p[0] + out[cb]) * p[5];\n    for (var e = lid.x; e < p[5]; e = e + 256u) { embed_out[e] = table[base + e]; }\n";
+    let end = text.rfind("\n}").expect("main's closing brace");
+    text.insert_str(end + 1, gather);
+    text
+}
+
 pub const SAMPLE_TOPK_F32: &str = r#"
 // 0=vocab 1=topk 2=temperature(bits) 3=allow_eos*2 + out_offset 4=noise row offset
 @group(0) @binding(0) var<storage, read> logits: array<f32>;

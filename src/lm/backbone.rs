@@ -78,6 +78,8 @@ pub struct DepthFusedGpu {
     pub embed: Tensor,
     pub embed_sum_kernel: crate::gpu::Kernel,
     pub sample_kernel: crate::gpu::Kernel,
+    /// Sampler with the embedding gather folded in (one dispatch per codebook).
+    pub sample_embed_kernel: crate::gpu::Kernel,
     pub head0_kernel: crate::gpu::Kernel,
     pub head_bf16_kernel: crate::gpu::Kernel,
     pub norm_head_kernel: crate::gpu::Kernel,
@@ -1533,6 +1535,11 @@ impl Lm {
                     crate::shaders::SAMPLE_TOPK_F32
                 },
                 "ro,ro,rw",
+            ),
+            sample_embed_kernel: gpu.kernel_params(
+                "frame.sample_topk_embed",
+                &crate::shaders::sample_topk_embed(crate::gpu_ops::subgroup_enabled(gpu)),
+                "ro,ro,rw,ro,rw",
             ),
             head0_kernel: gpu.kernel_params(
                 "frame.head0",

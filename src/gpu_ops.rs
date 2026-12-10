@@ -1076,6 +1076,42 @@ pub fn f_sample_topk_offset(
     );
 }
 
+/// [`f_sample_topk_offset`] with the sampled token's embedding row gathered in
+/// the same dispatch (`hidden` words from the table row).
+#[allow(clippy::too_many_arguments)]
+pub fn f_sample_topk_embed(
+    k: &crate::gpu::Kernel,
+    gpu: &Gpu,
+    key: u64,
+    logits: &Buffer,
+    noise: &Buffer,
+    out: &Buffer,
+    table: &Buffer,
+    embed: &Buffer,
+    vocab: usize,
+    topk: usize,
+    temperature: f32,
+    allow_eos: bool,
+    out_offset: usize,
+    noise_offset: usize,
+    hidden: usize,
+) {
+    k.run_params(
+        gpu,
+        key,
+        &[
+            vocab as u32,
+            topk as u32,
+            temperature.to_bits(),
+            ((out_offset as u32) << 1) | allow_eos as u32,
+            noise_offset as u32,
+            hidden as u32,
+        ],
+        &[logits, noise, out, table, embed],
+        (1, 1, 1),
+    );
+}
+
 /// F32 GEMV with cached bind group: vectorized on Warp32 subgroup adapters,
 /// 16-byte loads on portable adapters when `k % 4 == 0`, scalar fallback else.
 pub fn f_gemv_cached(

@@ -257,21 +257,47 @@ impl Lm {
         const PROJ_BASE: u64 = 0x4000_0000;
         let norm_buf = norm_w.gpu_buffer()?;
 
+        // One dispatch per codebook instead of two: the sampler gathers the
+        // sampled token's embedding row itself. `M5_NO_EMBED_FUSE` restores the
+        // separate `f_embed_sum` for an A/B.
+        let fused_embed = std::env::var_os("M5_NO_EMBED_FUSE").is_none();
+        let table_buf = table.gpu_buffer()?;
+        let embed_buf = d.embed.gpu_buffer()?;
         let sample = |logits: &BufferRef, cb: usize, allow: bool, slot: usize| {
-            gpu_ops::f_sample_topk_offset(
-                &d.sample_kernel,
-                gpu,
-                SAMPLE_BASE | slot as u64,
-                logits,
-                noise_buffer,
-                token_buffer,
-                AUDIO_VOCAB,
-                topk,
-                temperature,
-                allow,
-                slot,
-                cb * AUDIO_VOCAB,
-            );
+            if fused_embed {
+                gpu_ops::f_sample_topk_embed(
+                    &d.sample_embed_kernel,
+                    gpu,
+                    SAMPLE_BASE | slot as u64,
+                    logits,
+                    noise_buffer,
+                    token_buffer,
+                    table_buf,
+                    embed_buf,
+                    AUDIO_VOCAB,
+                    topk,
+                    temperature,
+                    allow,
+                    slot,
+                    cb * AUDIO_VOCAB,
+                    HIDDEN,
+                );
+            } else {
+                gpu_ops::f_sample_topk_offset(
+                    &d.sample_kernel,
+                    gpu,
+                    SAMPLE_BASE | slot as u64,
+                    logits,
+                    noise_buffer,
+                    token_buffer,
+                    AUDIO_VOCAB,
+                    topk,
+                    temperature,
+                    allow,
+                    slot,
+                    cb * AUDIO_VOCAB,
+                );
+            }
         };
 
         let bf16w = self.head_bf16_weights();
@@ -314,18 +340,20 @@ impl Lm {
             let mut kv = d.kv.borrow_mut();
             kv.len = 0;
         }
-        gpu_ops::f_embed_sum(
-            &d.embed_sum_kernel,
-            gpu,
-            EMBED_BASE,
-            table.gpu_buffer()?,
-            token_buffer,
-            d.embed.gpu_buffer()?,
-            HIDDEN,
-            0,
-            1,
-            AUDIO_VOCAB,
-        );
+        if !fused_embed {
+            gpu_ops::f_embed_sum(
+                &d.embed_sum_kernel,
+                gpu,
+                EMBED_BASE,
+                table_buf,
+                token_buffer,
+                embed_buf,
+                HIDDEN,
+                0,
+                1,
+                AUDIO_VOCAB,
+            );
+        }
         let c0_inputs = [d.last_h.handle([1, HIDDEN])?, d.embed.handle([1, HIDDEN])?];
         for (position, input) in c0_inputs.iter().enumerate() {
             if let Some(w) = &bf16w {
@@ -392,18 +420,20 @@ impl Lm {
             if codebook + 1 == CODEBOOKS {
                 break;
             }
-            gpu_ops::f_embed_sum(
-                &d.embed_sum_kernel,
-                gpu,
-                EMBED_BASE | codebook as u64,
-                table.gpu_buffer()?,
-                token_buffer,
-                d.embed.gpu_buffer()?,
-                HIDDEN,
-                codebook,
-                1,
-                AUDIO_VOCAB,
-            );
+            if !fused_embed {
+                gpu_ops::f_embed_sum(
+                    &d.embed_sum_kernel,
+                    gpu,
+                    EMBED_BASE | codebook as u64,
+                    table_buf,
+                    token_buffer,
+                    embed_buf,
+                    HIDDEN,
+                    codebook,
+                    1,
+                    AUDIO_VOCAB,
+                );
+            }
             if let Some(w) = &bf16w {
                 gpu_ops::f_gemv(
                     &d.head_bf16_kernel,
