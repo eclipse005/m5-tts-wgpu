@@ -1867,6 +1867,389 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
 }
 "#;
 
+/// TT=128 form of [`CONV1D_CL_SNAKE_F16`]: eight row groups per thread
+/// (32 accumulators), 15.9 KB of shared memory. Halves the weight re-reads.
+pub const CONV1D_CL_SNAKE_F16_T128: &str = r#"
+enable f16;
+// 0=cin
+// 0=cin 1=cout 2=ks 3=dilation 4=stride 5=pad 6=t_in 7=t_out
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f16>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read> alpha: array<f32>;
+@group(0) @binding(4) var<storage, read> beta: array<f32>;
+@group(0) @binding(5) var<storage, read_write> y: array<f32>;
+@group(0) @binding(6) var<storage, read> p: array<u32, 9>;
+// p[8] == 1u enables the SnakeBeta form (otherwise raw x is staged).
+
+const TT: u32 = 128u;
+const CT: u32 = 64u;
+const CI: u32 = 16u;
+const PAD: u32 = 184u;
+// 16 channels x 184 padded timesteps = 11,776 B, plus a 16 x 65 weight tile
+// (4,160 B), together 15,936 B <= 16 KiB. TT=128 halves the weight re-reads.
+var<workgroup> stage: array<f32, 16 * 184>;
+var<workgroup> w_tile: array<f32, 16 * 65>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(local_invocation_index) tid: u32,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t0 = wid.x * TT;
+    let co0 = wid.y * CT;
+    let trow = lid.y;
+    let tcol = lid.x;
+    let span = (p[2] - 1u) * p[3] + 1u;
+    let win_len = TT * p[4] + span;
+
+    var a00: f32 = 0.0;
+    var a01: f32 = 0.0;
+    var a02: f32 = 0.0;
+    var a03: f32 = 0.0;
+    var a10: f32 = 0.0;
+    var a11: f32 = 0.0;
+    var a12: f32 = 0.0;
+    var a13: f32 = 0.0;
+    var a20: f32 = 0.0;
+    var a21: f32 = 0.0;
+    var a22: f32 = 0.0;
+    var a23: f32 = 0.0;
+    var a30: f32 = 0.0;
+    var a31: f32 = 0.0;
+    var a32: f32 = 0.0;
+    var a33: f32 = 0.0;
+    var a40: f32 = 0.0;
+    var a41: f32 = 0.0;
+    var a42: f32 = 0.0;
+    var a43: f32 = 0.0;
+    var a50: f32 = 0.0;
+    var a51: f32 = 0.0;
+    var a52: f32 = 0.0;
+    var a53: f32 = 0.0;
+    var a60: f32 = 0.0;
+    var a61: f32 = 0.0;
+    var a62: f32 = 0.0;
+    var a63: f32 = 0.0;
+    var a70: f32 = 0.0;
+    var a71: f32 = 0.0;
+    var a72: f32 = 0.0;
+    var a73: f32 = 0.0;
+
+    let chunks = (p[0] + CI - 1u) / CI;
+    for (var c0 = 0u; c0 < chunks; c0 = c0 + 1u) {
+        for (var i = tid; i < CI * win_len; i = i + 256u) {
+            let ci_local = i % CI;
+            let j = i / CI;
+            let ci = c0 * CI + ci_local;
+            var value = 0.0;
+            if (ci < p[0]) {
+                let src = i32(t0 * p[4]) + i32(j) - i32(p[5]);
+                if (src >= 0 && src < i32(p[6])) {
+                    let raw = x[u32(src) * p[0] + ci];
+                    if (p[8] == 1u) {
+                        let s = sin(raw * alpha[ci]);
+                        value = raw + s * s / beta[ci];
+                    } else {
+                        value = raw;
+                    }
+                }
+            }
+            stage[ci_local * PAD + j] = value;
+        }
+        workgroupBarrier();
+
+        for (var tap = 0u; tap < p[2]; tap = tap + 1u) {
+            for (var wi = tid; wi < CI * CT; wi = wi + 256u) {
+                let ci_w = wi / CT;
+                let co_w = wi % CT;
+                let ci = c0 * CI + ci_w;
+                let co = co0 + co_w;
+                var wv = 0.0;
+                if (ci < p[0] && co < p[1]) {
+                    wv = f32(w[(tap * p[0] + ci) * p[1] + co]);
+                }
+                w_tile[ci_w * 65u + co_w] = wv;
+            }
+            workgroupBarrier();
+            for (var ci_local = 0u; ci_local < CI; ci_local = ci_local + 1u) {
+                let s_base = ci_local * PAD + tap * p[3];
+                let x0 = f32(stage[s_base + (trow + 0u) * p[4]]);
+                let x1 = f32(stage[s_base + (trow + 16u) * p[4]]);
+                let x2 = f32(stage[s_base + (trow + 32u) * p[4]]);
+                let x3 = f32(stage[s_base + (trow + 48u) * p[4]]);
+                let x4 = f32(stage[s_base + (trow + 64u) * p[4]]);
+                let x5 = f32(stage[s_base + (trow + 80u) * p[4]]);
+                let x6 = f32(stage[s_base + (trow + 96u) * p[4]]);
+                let x7 = f32(stage[s_base + (trow + 112u) * p[4]]);
+                let w_base = ci_local * 65u + tcol;
+                let w0 = f32(w_tile[w_base + 0u]);
+                let w1 = f32(w_tile[w_base + 16u]);
+                let w2 = f32(w_tile[w_base + 32u]);
+                let w3 = f32(w_tile[w_base + 48u]);
+                a00 = fma(x0, w0, a00);
+                a01 = fma(x0, w1, a01);
+                a02 = fma(x0, w2, a02);
+                a03 = fma(x0, w3, a03);
+                a10 = fma(x1, w0, a10);
+                a11 = fma(x1, w1, a11);
+                a12 = fma(x1, w2, a12);
+                a13 = fma(x1, w3, a13);
+                a20 = fma(x2, w0, a20);
+                a21 = fma(x2, w1, a21);
+                a22 = fma(x2, w2, a22);
+                a23 = fma(x2, w3, a23);
+                a30 = fma(x3, w0, a30);
+                a31 = fma(x3, w1, a31);
+                a32 = fma(x3, w2, a32);
+                a33 = fma(x3, w3, a33);
+                a40 = fma(x4, w0, a40);
+                a41 = fma(x4, w1, a41);
+                a42 = fma(x4, w2, a42);
+                a43 = fma(x4, w3, a43);
+                a50 = fma(x5, w0, a50);
+                a51 = fma(x5, w1, a51);
+                a52 = fma(x5, w2, a52);
+                a53 = fma(x5, w3, a53);
+                a60 = fma(x6, w0, a60);
+                a61 = fma(x6, w1, a61);
+                a62 = fma(x6, w2, a62);
+                a63 = fma(x6, w3, a63);
+                a70 = fma(x7, w0, a70);
+                a71 = fma(x7, w1, a71);
+                a72 = fma(x7, w2, a72);
+                a73 = fma(x7, w3, a73);
+            }
+            workgroupBarrier();
+        }
+    }
+
+        {
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a00 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a01 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a02 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 0u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a03 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a10 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a11 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a12 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 16u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a13 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a20 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a21 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a22 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 32u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a23 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a30 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a31 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a32 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 48u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a33 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 64u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a40 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 64u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a41 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 64u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a42 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 64u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a43 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 80u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a50 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 80u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a51 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 80u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a52 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 80u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a53 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 96u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a60 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 96u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a61 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 96u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a62 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 96u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a63 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 112u;
+            let co = co0 + tcol + 0u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a70 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 112u;
+            let co = co0 + tcol + 16u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a71 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 112u;
+            let co = co0 + tcol + 32u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a72 + b[co];
+            }
+        }
+        {
+            let t = t0 + trow + 112u;
+            let co = co0 + tcol + 48u;
+            if (t < p[7] && co < p[1]) {
+                y[t * p[1] + co] = a73 + b[co];
+            }
+        }
+}
+"#;
+
 /// Register-blocked channels-last conv: 8 timesteps x 8 output channels per
 /// thread (64 named accumulators), 16 staged input channels per chunk. The
 /// previous staged kernel read its staged window through a runtime-indexed

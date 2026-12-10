@@ -359,6 +359,8 @@ impl Codec {
             bail!("seanet_impl_cl is GPU-only");
         };
         let cfg = &self.cfg;
+        let profile = std::env::var("M5_PROFILE").is_ok();
+        let mut phase = std::time::Instant::now();
         let [_, frames] = upsampled.shape();
         // The upsampler's `[1024, frames]` CF output is transposed once here;
         // from this point on the whole tail is CL.
@@ -413,6 +415,16 @@ impl Codec {
             )?;
             // [t_in, rate*cout] is bit-for-bit the CL tensor [t_in*rate, cout].
             h = up_cl.handle([t_in * rate, cout])?;
+            if profile {
+                gpu.sync();
+                eprintln!(
+                    "      up{} {}x: {:.3}s",
+                    index + 1,
+                    rate,
+                    phase.elapsed().as_secs_f64()
+                );
+                phase = std::time::Instant::now();
+            }
             for (unit, dilation) in [(2usize, 1usize), (3, 3), (4, 9)] {
                 let up = format!("{prefix}.block.{unit}");
                 let ch = h.shape()[1];
@@ -455,6 +467,16 @@ impl Codec {
                     ch,
                 );
                 h = out;
+                if profile {
+                    gpu.sync();
+                    eprintln!(
+                        "      unit{unit} t={} ch={}: {:.3}s",
+                        h.shape()[0],
+                        h.shape()[1],
+                        phase.elapsed().as_secs_f64()
+                    );
+                    phase = std::time::Instant::now();
+                }
             }
         }
 
@@ -624,7 +646,7 @@ impl Codec {
         if crate::gpu_ops::f16_enabled(gpu) {
             gpu.pipeline(
                 "conv1d_cl_snake_f16_w",
-                shaders::CONV1D_CL_SNAKE_F16,
+                shaders::CONV1D_CL_SNAKE_F16_T128,
                 "main",
             );
         }

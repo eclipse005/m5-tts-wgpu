@@ -622,6 +622,7 @@ pub fn conv_transpose1d(
     t_in: usize,
 ) {
     let t_out = t_in * stride;
+    log_conv("convT1d", cin, cout, ks, t_out, stride);
     let params = gpu.params_u32(&[
         cin as u32,
         cout as u32,
@@ -1835,6 +1836,18 @@ pub fn replicate_pad_cl(
 /// Register-blocked channels-last conv (8x8 per thread). Same contract as
 /// `conv1d_cl`; dispatched by the codec for stride <= 2 shapes.
 #[allow(clippy::too_many_arguments)]
+/// `M5_PROFILE_CONV=1` prints every convolution's geometry and FLOPs, which is
+/// how the codec's conv mix was audited on the GPU.
+fn log_conv(kind: &str, cin: usize, cout: usize, ks: usize, t_out: usize, stride: usize) {
+    if std::env::var_os("M5_PROFILE_CONV").is_some() {
+        let macs = cin as u64 * cout as u64 * ks as u64 * t_out as u64;
+        eprintln!(
+            "conv {kind:<10} cin={cin:<4} cout={cout:<4} ks={ks} s={stride} t_out={t_out:<6} {:.1} MMAC",
+            macs as f64 / 1e6
+        );
+    }
+}
+
 pub fn conv1d_reg8(
     gpu: &Gpu,
     x: &Buffer,
@@ -1850,6 +1863,7 @@ pub fn conv1d_reg8(
     t_in: usize,
     t_out: usize,
 ) {
+    log_conv("conv1d_reg8", cin, cout, ks, t_out, stride);
     let params = gpu.params_u32(&[
         cin as u32,
         cout as u32,
@@ -1941,10 +1955,10 @@ pub fn conv1d_cl_snake_f16_w(
         t_out as u32,
         snake as u32,
     ]);
-    let groups = (t_out.div_ceil(64) as u32, cout.div_ceil(64) as u32, 1);
+    let groups = (t_out.div_ceil(128) as u32, cout.div_ceil(64) as u32, 1);
     gpu.dispatch_params(
         "conv1d_cl_snake_f16_w",
-        shaders::CONV1D_CL_SNAKE_F16,
+        shaders::CONV1D_CL_SNAKE_F16_T128,
         "main",
         &[(0, x), (1, w), (2, bias), (3, alpha), (4, beta), (5, y)],
         &params,
@@ -2024,6 +2038,7 @@ pub fn conv1d_cl(
     t_in: usize,
     t_out: usize,
 ) {
+    log_conv("conv1d_cl", cin, cout, ks, t_out, stride);
     let params = gpu.params_u32(&[
         cin as u32,
         cout as u32,
