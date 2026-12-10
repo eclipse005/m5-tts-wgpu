@@ -692,6 +692,7 @@ impl Kernel {
         workgroups: (u32, u32, u32),
         _params_dyn: bool,
     ) {
+        let started = host_timing_on().then(std::time::Instant::now);
         let hit = {
             let cache = self.cache.borrow();
             cache
@@ -759,7 +760,41 @@ impl Kernel {
             gpu.write_u32(&params_buffer, uni);
         }
         gpu.record(&self.pipe, &bind, workgroups);
+        if let Some(started) = started {
+            HOST_ENCODE_NS.fetch_add(
+                started.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            HOST_ENCODE_OPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
+}
+
+/// Host time spent recording one dispatch (`Kernel::run_impl`) and replaying the
+/// pending batch into a compute pass. `M5_PROFILE` prints both, which is how the
+/// "is this host-bound or GPU-bound" question gets answered without perturbing
+/// the model (an ablation that skips the dispatch makes it never reach EOS).
+pub static HOST_ENCODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HOST_ENCODE_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HOST_PASS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HOST_PASS_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the host-side dispatch timings are on. `M5_PROFILE` only, so an
+/// ordinary run pays one relaxed atomic load per dispatch instead of two
+/// `Instant::now` calls (which would add ~0.1 us each to a 0.28 us path).
+fn host_timing_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("M5_PROFILE").is_some())
+}
+
+/// `(encode_ms, ops, pass_ms, passes)` since the last call, then reset.
+pub fn host_encode_stats() -> (f64, u64, f64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ns = HOST_ENCODE_NS.swap(0, Relaxed);
+    let ops = HOST_ENCODE_OPS.swap(0, Relaxed);
+    let pns = HOST_PASS_NS.swap(0, Relaxed);
+    let pops = HOST_PASS_OPS.swap(0, Relaxed);
+    (ns as f64 / 1e6, ops, pns as f64 / 1e6, pops)
 }
 
 /// One recorded dispatch, replayed into a single compute pass at flush time./// One recorded dispatch, replayed into a single compute pass at flush time.
@@ -1939,7 +1974,16 @@ impl Gpu {
             self.queue.write_buffer(&self.arena, 0, &host[..used]);
         }
         self.arena_used.set(0);
-        if let Some(batch) = self.encode_batch() {
+        let pass_started = host_timing_on().then(std::time::Instant::now);
+        let encoded = self.encode_batch();
+        if let Some(pass_started) = pass_started {
+            HOST_PASS_NS.fetch_add(
+                pass_started.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            HOST_PASS_OPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(batch) = encoded {
             self.queue.submit(std::iter::once(batch));
             self.drain_deferred();
             let n = self.in_flight.get() + 1;

@@ -641,6 +641,10 @@ impl Pipeline {
             eprintln!("  backbone prefill: {:.3}s", phase.elapsed().as_secs_f64());
         }
         phase = std::time::Instant::now();
+        if profile {
+            // Attribute the dispatch-cost counters to the generation loop only.
+            let _ = crate::gpu::host_encode_stats();
+        }
         let mut generated: Vec<u32> = Vec::new();
         let mut eos = false;
         let (mut t_noise, mut t_depth, mut t_step) = (0.0f64, 0.0f64, 0.0f64);
@@ -765,6 +769,16 @@ impl Pipeline {
                 t_noise * 1e3 / generated_frames.max(1) as f64,
                 t_depth * 1e3 / generated_frames.max(1) as f64,
                 t_step * 1e3 / generated_frames.max(1) as f64
+            );
+            let (enc_ms, enc_ops, pass_ms, passes) = crate::gpu::host_encode_stats();
+            let per = if enc_ops > 0 {
+                enc_ms * 1e3 / enc_ops as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "    host: encode {:.1} ms in {} dispatches ({per:.2} us each) | pass recording {:.1} ms in {} batches",
+                enc_ms, enc_ops, pass_ms, passes
             );
         }
         phase = std::time::Instant::now();
