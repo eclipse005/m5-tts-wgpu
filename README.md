@@ -172,6 +172,15 @@ The hand-written SIMD kernels are AVX2 on x86-64. On Apple Silicon and other ARM
 hosts the CPU backend falls back to portable code — build with `--device gpu`
 (Metal) there; the numbers above are x86.
 
+One caveat wgpu does not expose: its Metal backend advertises a `4..64` subgroup
+range (a "typical values" constant, not a query) while every Apple simdgroup is
+32 lanes. A kernel that gates its 32-lane fast path on the advertised range would
+silently take the portable fallback on every Mac, so the engine measures
+`@builtin(subgroup_size)` once at startup and pins the tier from the result.
+`M5_FORCE_WARP32=1` overrides it and `M5_NO_SUBGROUP_PROBE=1` disables the probe,
+both for A/B testing. On an M4 this is the difference between 31.5 and 25.6 ms
+per depth frame, with byte-identical output.
+
 DX12 is compiled out on purpose, as in the sibling
 [ming-3.0-tts-wgpu](https://github.com/eclipse005/ming-3.0-tts-wgpu) port: wgpu
 30's default `dx12` backend pulls `windows = 0.62`, which does not build next to

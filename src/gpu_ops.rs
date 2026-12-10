@@ -15,8 +15,15 @@ pub fn subgroup_enabled(gpu: &Gpu) -> bool {
 
 /// Warp32 row-per-subgroup kernels require exactly 32-lane subgroups; wider or
 /// generic adapters stay on the portable shared-memory kernels.
+///
+/// `M5_FORCE_WARP32=1` pins the tier for adapters whose subgroup range contains
+/// 32 but is not exactly `(32, 32)` — Apple reports `4..64`, so the measured
+/// `@builtin(subgroup_size)` is the only way to know. Keep it as an override
+/// rather than widening the tier test: Intel's ranges also contain 32.
 pub fn warp32_subgroup_enabled(gpu: &Gpu) -> bool {
-    subgroup_enabled(gpu) && gpu.caps().subgroup_tier == crate::gpu::SubgroupTier::Warp32
+    subgroup_enabled(gpu)
+        && (gpu.caps().subgroup_tier == crate::gpu::SubgroupTier::Warp32
+            || std::env::var_os("M5_FORCE_WARP32").is_some())
 }
 
 /// Whether this adapter can run native `enable f16;` kernels.

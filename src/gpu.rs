@@ -485,6 +485,108 @@ pub fn list_adapters() -> Result<Vec<DeviceCaps>> {
         .collect())
 }
 
+/// The real width of one subgroup, measured by a 32-lane dispatch that writes
+/// `@builtin(subgroup_size)`.
+///
+/// wgpu-hal hard-codes Metal's advertised range to `4..64` ("typical values",
+/// not a query), so [`SubgroupTier::of`] cannot pin the class down and the
+/// engine falls back to the portable shared-memory kernels. The NVIDIA
+/// reference this port was tuned on runs the warp32 kernels, so measuring the
+/// width is what keeps Apple silicon on the same path. A build/validation
+/// failure returns `None` and the tier stays whatever the range said.
+fn measure_subgroup_size(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<u32> {
+    const PROBE: &str = r#"
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+
+@compute @workgroup_size(32)
+fn main(@builtin(subgroup_size) size: u32) {
+    out[0] = size;
+}
+"#;
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("subgroup-size-probe"),
+        source: wgpu::ShaderSource::Wgsl(PROBE.into()),
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("subgroup-size-probe"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("subgroup-size-probe"),
+        layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("subgroup-size-probe"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        })),
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let storage = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("subgroup-size-probe"),
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("subgroup-size-probe-read"),
+        size: 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("subgroup-size-probe"),
+        layout: &layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: storage.as_entire_binding(),
+        }],
+    });
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&storage, 0, &readback, 0, 4);
+    queue.submit([encoder.finish()]);
+    let built = pollster::block_on(scope.pop()).is_none();
+    if !built
+        || device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .is_err()
+    {
+        return None;
+    }
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().ok()?.ok()?;
+    let value = {
+        let view = slice.get_mapped_range().ok()?;
+        u32::from_le_bytes([view[0], view[1], view[2], view[3]])
+    };
+    readback.unmap();
+    Some(value)
+}
+
 fn caps_of(
     info: &wgpu::AdapterInfo,
     features: wgpu::Features,
@@ -922,7 +1024,7 @@ impl Gpu {
                 required |= feature;
             }
         }
-        let caps = caps_of(&info, required, &adapter.limits());
+        let mut caps = caps_of(&info, required, &adapter.limits());
         let (device, queue) = pollster::block_on(async {
             adapter
                 .request_device(&wgpu::DeviceDescriptor {
@@ -936,6 +1038,18 @@ impl Gpu {
                 .await
         })
         .context("request wgpu device")?;
+        // A range the kernel cannot pin down is not the same as a wide subgroup:
+        // Metal advertises 4..64 while every Apple simdgroup is 32. Measure it
+        // so the warp32 kernels the reference runs stay enabled.
+        if caps.subgroup_tier == SubgroupTier::Generic
+            && std::env::var_os("M5_NO_SUBGROUP_PROBE").is_none()
+        {
+            match measure_subgroup_size(&device, &queue) {
+                Some(32) => caps.subgroup_tier = SubgroupTier::Warp32,
+                Some(64) => caps.subgroup_tier = SubgroupTier::Wave64,
+                _ => {}
+            }
+        }
         // Windows resets the device (TDR) if a single submit runs longer than
         // ~2 s, and one SEANet block is already hundreds of dispatches. This cap
         // used to be 64 dispatches with a "ramp" of 8/16/32/64/128 submits in
