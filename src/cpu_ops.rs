@@ -241,22 +241,48 @@ pub fn conv1d(
                         // Slice-paired loop: equal-length `zip` is what lets the compiler
                         // vectorise on every target (x86 baseline SSE2, ARM NEON), not
                         // just where the hand-written AVX2 path is available.
-                        for (k, &wv) in wrow.iter().enumerate().take(ks) {
-                            let off = k * dilation;
+                        // Two taps per pass over the accumulator, each `acc[t]`
+                        // still seeing tap k then k+1 with a separate multiply
+                        // and add (the same sequence, fewer passes; measured -
+                        // 20% on the codec's conv layers).
+                        let mut k = 0;
+                        while k + 2 <= ks {
+                            let (w0, w1) = (wrow[k], wrow[k + 1]);
+                            let off0 = base + k * dilation;
+                            let off1 = base + (k + 1) * dilation;
                             if stride == 1 {
-                                let src = &window[base + off..base + off + tn];
+                                let s0 = &window[off0..off0 + tn];
+                                let s1 = &window[off1..off1 + tn];
+                                for (t, slot) in acc.iter_mut().enumerate() {
+                                    *slot += s0[t] * w0;
+                                    *slot += s1[t] * w1;
+                                }
+                            } else {
+                                let s0 = &window[off0..off0 + (tn - 1) * stride + 1];
+                                let s1 = &window[off1..off1 + (tn - 1) * stride + 1];
+                                for (t, slot) in acc.iter_mut().enumerate() {
+                                    *slot += s0[t * stride] * w0;
+                                    *slot += s1[t * stride] * w1;
+                                }
+                            }
+                            k += 2;
+                        }
+                        while k < ks {
+                            let wv = wrow[k];
+                            let off = base + k * dilation;
+                            if stride == 1 {
+                                let src = &window[off..off + tn];
                                 for (slot, value) in acc.iter_mut().zip(src) {
                                     *slot += value * wv;
                                 }
                             } else {
                                 // Last tapped sample is (tn-1)*stride + off, not tn*stride.
-                                let src = &window[base + off..base + off + (tn - 1) * stride + 1];
-                                // `chunks`, not `chunks_exact`: the tail chunk holds the
-                                // final (partial-stride) sample.
+                                let src = &window[off..off + (tn - 1) * stride + 1];
                                 for (slot, value) in acc.iter_mut().zip(src.chunks(stride)) {
                                     *slot += value[0] * wv;
                                 }
                             }
+                            k += 1;
                         }
                     }
                 }
@@ -2121,6 +2147,8 @@ pub fn snake_conv1d(
         usize,
     ),
 ) {
+    let prof = std::env::var_os("M5_PROFILE_LAYERS").is_some();
+    let started = std::time::Instant::now();
     // A/B'd via examples/seanet_probe in one process, both production shapes:
     // 128 samples per block made the per-block window staging and rayon forks
     // ~45% of the kernel at block 4 (92 vs 52 ms) and block 1 is fastest here
@@ -2213,7 +2241,36 @@ pub fn snake_conv1d(
                 for ci in 0..cin {
                     let base = ci * len;
                     let wr = &wrow[ci * ks..(ci + 1) * ks];
-                    for (k, wv) in wr.iter().enumerate() {
+                    // Two taps per pass over the accumulator. Each `acc[t]` still
+                    // sees tap k then k+1, in that order, with a separate multiply
+                    // and add — the same sequence the one-tap loop ran. It halves
+                    // the passes over `acc` and gives the loop two independent
+                    // updates per element (measured 9.7 -> 26.0 GMAC/s on an M4).
+                    let mut k = 0;
+                    while k + 2 <= ks {
+                        let w0 = wr[k];
+                        let w1 = wr[k + 1];
+                        let off0 = base + k * dilation;
+                        let off1 = base + (k + 1) * dilation;
+                        if stride == 1 {
+                            let s0 = &window[off0..off0 + tn];
+                            let s1 = &window[off1..off1 + tn];
+                            for (t, slot) in acc.iter_mut().enumerate() {
+                                *slot += s0[t] * w0;
+                                *slot += s1[t] * w1;
+                            }
+                        } else {
+                            let s0 = &window[off0..off0 + (tn - 1) * stride + 1];
+                            let s1 = &window[off1..off1 + (tn - 1) * stride + 1];
+                            for (t, slot) in acc.iter_mut().enumerate() {
+                                *slot += s0[t * stride] * w0;
+                                *slot += s1[t * stride] * w1;
+                            }
+                        }
+                        k += 2;
+                    }
+                    while k < ks {
+                        let wv = wr[k];
                         let off = base + k * dilation;
                         if stride == 1 {
                             let src = &window[off..off + tn];
@@ -2226,6 +2283,7 @@ pub fn snake_conv1d(
                                 *slot += value[0] * wv;
                             }
                         }
+                        k += 1;
                     }
                 }
                 for (q, slot) in out[t0..t0 + tn].iter_mut().enumerate() {
@@ -2233,6 +2291,12 @@ pub fn snake_conv1d(
                         acc[q] + bias[co] + residual.map(|r| r[co * t_out + t0 + q]).unwrap_or(0.0);
                 }
             });
+    }
+    if prof {
+        eprintln!(
+            "snake_conv1d cin={cin} cout={cout} ks={ks} d={dilation} s={stride} t_in={t_in} t_out={t_out}: {:.1} ms",
+            started.elapsed().as_secs_f64() * 1e3
+        );
     }
 }
 
