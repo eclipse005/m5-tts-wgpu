@@ -1914,10 +1914,10 @@ pub fn conv1d_cl_snake(
         t_in as u32,
         t_out as u32,
     ]);
-    let groups = (t_out.div_ceil(64) as u32, cout.div_ceil(64) as u32, 1);
+    let groups = (t_out.div_ceil(128) as u32, cout.div_ceil(64) as u32, 1);
     gpu.dispatch_params(
-        "conv1d_cl_snake",
-        shaders::CONV1D_CL_SNAKE_F32,
+        "conv1d_cl_snake_t128",
+        shaders::CONV1D_CL_SNAKE_F32_T128,
         "main",
         &[(0, x), (1, w), (2, bias), (3, alpha), (4, beta), (5, y)],
         &params,

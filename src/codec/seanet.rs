@@ -642,7 +642,7 @@ impl Codec {
         // adding dispatches to the idle queue.
         gpu.pipeline("gemm_64x64_f32", shaders::GEMM_64X64_F32, "main");
         gpu.pipeline("conv1d_cl", shaders::CONV1D_CL_F32, "main");
-        gpu.pipeline("conv1d_cl_snake", shaders::CONV1D_CL_SNAKE_F32, "main");
+        gpu.pipeline("conv1d_cl_snake_t128", shaders::CONV1D_CL_SNAKE_F32_T128, "main");
         if crate::gpu_ops::f16_enabled(gpu) {
             gpu.pipeline(
                 "conv1d_cl_snake_f16_w",
