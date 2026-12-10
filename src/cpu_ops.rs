@@ -17,6 +17,51 @@ fn wide_enough(n: usize) -> bool {
     n >= PAR_MIN
 }
 
+/// Four independent dot products against one `x`, for targets without AVX2.
+///
+/// Floating point is not reassociated here (and must not be): each output keeps
+/// the plain ascending-`k`, multiply-then-add chain, so the results are
+/// bit-identical to the per-output `.sum()` the callers used before. What the
+/// blocking buys is *interleaving*: one chain is a serial dependency on the add
+/// latency, four chains give the FPU four independent accumulators and let one
+/// `x` load feed all of them. Written for `[n, k]` weights, starting at output
+/// `first`, for `count` outputs.
+#[inline]
+fn dots_plain(x: &[f32], w: &[f32], k: usize, first: usize, count: usize, out: &mut [f32]) {
+    debug_assert_eq!(count, out.len());
+    let mut o = 0;
+    while o + 4 <= count {
+        let b = first + o;
+        let w0 = &w[b * k..(b + 1) * k];
+        let w1 = &w[(b + 1) * k..(b + 2) * k];
+        let w2 = &w[(b + 2) * k..(b + 3) * k];
+        let w3 = &w[(b + 3) * k..(b + 4) * k];
+        let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for i in 0..k {
+            let v = x[i];
+            a0 += v * w0[i];
+            a1 += v * w1[i];
+            a2 += v * w2[i];
+            a3 += v * w3[i];
+        }
+        out[o] = a0;
+        out[o + 1] = a1;
+        out[o + 2] = a2;
+        out[o + 3] = a3;
+        o += 4;
+    }
+    while o < count {
+        let b = first + o;
+        let row = &w[b * k..(b + 1) * k];
+        let mut acc = 0.0f32;
+        for i in 0..k {
+            acc += x[i] * row[i];
+        }
+        out[o] = acc;
+        o += 1;
+    }
+}
+
 /// `y[m,n] = sum_k x[m,k] * w[n,k] + bias[n]`, weight rows are `[out, in]`.
 pub fn linear(
     x: &[f32],
@@ -32,25 +77,27 @@ pub fn linear(
     // difference between ~0.6 and ~10 GFLOP/s for the per-frame GEMMs.
     if m == 1 {
         let xr = &x[..k];
-        let vectorised = avx2_available();
-        // A single decode step is 512x512: forking rayon for ~0.3 M MAC costs more
-        // than the arithmetic, so small GEMVs run serially.
-        let parallel = true; // measured: forking beats serial even at 0.3M MAC
-        let body = |(c, slot): (usize, &mut f32)| {
-            let wr = &w[c * k..(c + 1) * k];
-            let dot = if vectorised {
+        if avx2_available() {
+            let body = |(c, slot): (usize, &mut f32)| {
+                let wr = &w[c * k..(c + 1) * k];
                 // SAFETY: guarded by `avx2_available()`.
-                unsafe { dot_avx2(xr, wr, k) }
-            } else {
-                // Equal-length zip: vectorises on every target, not just AVX2.
-                xr.iter().zip(wr).map(|(a, b)| a * b).sum()
+                let dot = unsafe { dot_avx2(xr, wr, k) };
+                *slot = dot + bias.map(|b| b[c]).unwrap_or(0.0);
             };
-            *slot = dot + bias.map(|b| b[c]).unwrap_or(0.0);
-        };
-        if parallel {
             y.par_iter_mut().enumerate().with_min_len(16).for_each(body);
         } else {
-            y.iter_mut().enumerate().for_each(body);
+            // No AVX2: the old path was one serial `.sum()` chain per output,
+            // which is add-latency bound. Four outputs per task interleave four
+            // chains without touching the order (`dots_plain`).
+            y.par_chunks_mut(4).enumerate().for_each(|(chunk, out)| {
+                let first = chunk * 4;
+                dots_plain(xr, w, k, first, out.len(), out);
+                if let Some(b) = bias {
+                    for (j, slot) in out.iter_mut().enumerate() {
+                        *slot += b[first + j];
+                    }
+                }
+            });
         }
         return;
     }
@@ -59,16 +106,20 @@ pub fn linear(
         // AVX2 dots per output column: the scalar inner loop ran the codec's
         // pre_transformer GEMMs at ~70 GFLOP/s. Weights (<= 12 MB at these
         // shapes) re-read from L3 per row, which L3 bandwidth absorbs.
-        let vectorised = avx2_available();
-        for (c, slot) in out.iter_mut().enumerate() {
-            let wr = &w[c * k..(c + 1) * k];
-            let dot = if vectorised {
+        if avx2_available() {
+            for (c, slot) in out.iter_mut().enumerate() {
+                let wr = &w[c * k..(c + 1) * k];
                 // SAFETY: guarded by `avx2_available()`.
-                unsafe { dot_avx2(xr, wr, k) }
-            } else {
-                xr.iter().zip(wr).map(|(a, b)| a * b).sum()
-            };
-            *slot = dot + bias.map(|b| b[c]).unwrap_or(0.0);
+                let dot = unsafe { dot_avx2(xr, wr, k) };
+                *slot = dot + bias.map(|b| b[c]).unwrap_or(0.0);
+            }
+        } else {
+            dots_plain(xr, w, k, 0, out.len(), out);
+            if let Some(b) = bias {
+                for (c, slot) in out.iter_mut().enumerate() {
+                    *slot += b[c];
+                }
+            }
         }
     };
     y.par_chunks_mut(n)
@@ -1458,23 +1509,28 @@ pub fn rms_norm_gemv(
     for c in 0..cols {
         normed[c] = x[c] * inv * norm_w[c];
     }
-    let dot = |r: usize| -> f32 {
-        let row = &w[r * cols..(r + 1) * cols];
-        let mut acc = 0.0f32;
-        if avx2_available() {
+    if avx2_available() {
+        let dot = |r: usize| -> f32 {
+            let row = &w[r * cols..(r + 1) * cols];
             // SAFETY: guarded by `avx2_available()`.
-            acc = unsafe { dot_avx2(&normed, row, cols) };
-        } else {
-            for c in 0..cols {
-                acc += normed[c] * row[c];
+            let acc = unsafe { dot_avx2(&normed, row, cols) };
+            acc + bias.map(|b| b[r]).unwrap_or(0.0)
+        };
+        y.par_iter_mut()
+            .enumerate()
+            .with_min_len(16)
+            .for_each(|(r, slot)| *slot = dot(r));
+    } else {
+        y.par_chunks_mut(4).enumerate().for_each(|(chunk, out)| {
+            let first = chunk * 4;
+            dots_plain(&normed, w, cols, first, out.len(), out);
+            if let Some(b) = bias {
+                for (j, slot) in out.iter_mut().enumerate() {
+                    *slot += b[first + j];
+                }
             }
-        }
-        acc + bias.map(|b| b[r]).unwrap_or(0.0)
-    };
-    y.par_iter_mut()
-        .enumerate()
-        .with_min_len(16)
-        .for_each(|(r, slot)| *slot = dot(r));
+        });
+    }
 }
 
 /// `y = W @ x + residual`: projection and residual add in one pass.
@@ -1483,20 +1539,26 @@ pub fn gemv_add(x: &[f32], w: &[f32], residual: &[f32], y: &mut [f32], k: usize,
     assert_eq!(y.len(), n, "gemv_add output");
     assert_eq!(residual.len(), n, "gemv_add residual");
     assert_eq!(w.len(), n * k, "gemv_add weight");
-    let dot = |r: usize| -> f32 {
-        let row = &w[r * k..(r + 1) * k];
-        let acc = if avx2_available() {
+    if avx2_available() {
+        let dot = |r: usize| -> f32 {
+            let row = &w[r * k..(r + 1) * k];
             // SAFETY: guarded by `avx2_available()`.
-            unsafe { dot_avx2(x, row, k) }
-        } else {
-            x.iter().zip(row).map(|(a, b)| a * b).sum()
+            let acc = unsafe { dot_avx2(x, row, k) };
+            acc + residual[r]
         };
-        acc + residual[r]
-    };
-    y.par_iter_mut()
-        .enumerate()
-        .with_min_len(16)
-        .for_each(|(r, slot)| *slot = dot(r));
+        y.par_iter_mut()
+            .enumerate()
+            .with_min_len(16)
+            .for_each(|(r, slot)| *slot = dot(r));
+    } else {
+        y.par_chunks_mut(4).enumerate().for_each(|(chunk, out)| {
+            let first = chunk * 4;
+            dots_plain(x, w, k, first, out.len(), out);
+            for (j, slot) in out.iter_mut().enumerate() {
+                *slot += residual[first + j];
+            }
+        });
+    }
 }
 
 /// `y = W @ (silu(gate) * up)`: the SwiGLU activation and the down projection fused.
@@ -1519,20 +1581,26 @@ pub fn silu_gemv(
         let g = gate[i];
         act[i] = (g / (1.0 + (-g).exp())) * up[i];
     }
-    let dot = |r: usize| -> f32 {
-        let row = &w[r * inter..(r + 1) * inter];
-        let acc = if avx2_available() {
+    if avx2_available() {
+        let dot = |r: usize| -> f32 {
+            let row = &w[r * inter..(r + 1) * inter];
             // SAFETY: guarded by `avx2_available()`.
-            unsafe { dot_avx2(&act, row, inter) }
-        } else {
-            act.iter().zip(row).map(|(a, b)| a * b).sum()
+            let acc = unsafe { dot_avx2(&act, row, inter) };
+            acc + residual[r]
         };
-        acc + residual[r]
-    };
-    y.par_iter_mut()
-        .enumerate()
-        .with_min_len(16)
-        .for_each(|(r, slot)| *slot = dot(r));
+        y.par_iter_mut()
+            .enumerate()
+            .with_min_len(16)
+            .for_each(|(r, slot)| *slot = dot(r));
+    } else {
+        y.par_chunks_mut(4).enumerate().for_each(|(chunk, out)| {
+            let first = chunk * 4;
+            dots_plain(&act, w, inter, first, out.len(), out);
+            for (j, slot) in out.iter_mut().enumerate() {
+                *slot += residual[first + j];
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
